@@ -28,8 +28,16 @@ final class AgentPresence: ObservableObject {
         // Grok Bot is an Electron desktop app. We only use Launch Services
         // metadata here; the app's private stores and chat contents stay out
         // of the island's observer boundary.
-        .grokBot: "com.anysphere.sand"
+        .grokBot: "com.anysphere.sand",
+        .antigravity: "com.google.antigravity"
     ]
+    private static let candidateBundleIDs: [AgentKind: [String]] = [
+        .antigravity: ["com.google.antigravity", "com.google.antigravity-ide"]
+    ]
+
+    private static func bundleIdentifiers(for kind: AgentKind) -> [String] {
+        candidateBundleIDs[kind] ?? (bundleIDs[kind].map { [$0] } ?? [])
+    }
 
     init() {
         refresh()
@@ -55,7 +63,8 @@ final class AgentPresence: ObservableObject {
             return
         }
         opening.insert(kind)
-        let configuration = Self.openConfiguration(bundleID: Self.bundleIDs[kind], isRunning: running.contains(kind))
+        let activeBundleID = resolvedBundleID(for: kind)
+        let configuration = Self.openConfiguration(bundleID: activeBundleID, isRunning: running.contains(kind))
         NSWorkspace.shared.openApplication(at: url, configuration: configuration) { [weak self] app, error in
             Task { @MainActor in
                 guard let self else { return }
@@ -288,12 +297,28 @@ final class AgentPresence: ObservableObject {
         return width >= 100 && height >= 100
     }
 
+    private func resolvedBundleID(for kind: AgentKind) -> String? {
+        let candidates = Self.bundleIdentifiers(for: kind)
+        if let runningMatch = candidates.first(where: { candidate in
+            NSWorkspace.shared.runningApplications.contains { $0.bundleIdentifier == candidate && !$0.isTerminated }
+        }) {
+            return runningMatch
+        }
+        return candidates.first { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) != nil } ?? candidates.first
+    }
+
     private func applicationURL(for kind: AgentKind) -> URL? {
-        guard let bundleID = Self.bundleIDs[kind] else { return nil }
-        if let running = NSWorkspace.shared.runningApplications.first(where: {
-            $0.bundleIdentifier == bundleID && !$0.isTerminated
-        }), let url = running.bundleURL { return url }
-        return NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)
+        let candidates = Self.bundleIdentifiers(for: kind)
+        guard !candidates.isEmpty else { return nil }
+        for bundleID in candidates {
+            if let running = NSWorkspace.shared.runningApplications.first(where: {
+                $0.bundleIdentifier == bundleID && !$0.isTerminated
+            }), let url = running.bundleURL { return url }
+        }
+        for bundleID in candidates {
+            if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) { return url }
+        }
+        return nil
     }
 
     private static let bundledIconTag = "bundled"
@@ -306,8 +331,9 @@ final class AgentPresence: ObservableObject {
     }
 
     private func refresh() {
-        for (kind, bundleID) in Self.bundleIDs {
-            if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+        for kind in Self.bundleIDs.keys {
+            if let bundleID = resolvedBundleID(for: kind),
+               let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
                 if iconPaths[kind] != url.path {
                     icons[kind] = NSWorkspace.shared.icon(forFile: url.path)
                     iconPaths[kind] = url.path
@@ -320,10 +346,15 @@ final class AgentPresence: ObservableObject {
             }
         }
         let ids = Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
-        let nextRunning = Set(Self.bundleIDs.compactMap { ids.contains($0.value) ? $0.key : nil })
+        let nextRunning = Set(Self.bundleIDs.keys.filter { kind in
+            Self.bundleIdentifiers(for: kind).contains { ids.contains($0) }
+        })
         if running != nextRunning { running = nextRunning }
         let activeID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-        let nextForeground = Self.bundleIDs.first { $0.value == activeID }?.key
+        let nextForeground = Self.bundleIDs.keys.first { kind in
+            guard let activeID else { return false }
+            return Self.bundleIdentifiers(for: kind).contains(activeID)
+        }
         if foreground != nextForeground { foreground = nextForeground }
     }
 

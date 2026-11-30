@@ -8,9 +8,9 @@ public enum AgentActivityMotion {
 
     public static func isExecuting(_ task: AgentTask?, now: Date) -> Bool {
         guard let task, task.source.isLive, task.status == .running,
-              !task.requiresApproval, !["AmbiguousTurn", "DoubaoSilent", "DoubaoAbandoned", "ClaudeChatUnknown", "SupersededTrajectory", "HookTrackingEnded"].contains(task.sourceEvent ?? "") else { return false }
+              !task.requiresApproval, !["AmbiguousTurn", "DoubaoSilent", "DoubaoAbandoned", "GrokBotSilent", "AntigravitySilent", "ClaudeChatUnknown", "SupersededTrajectory", "HookTrackingEnded"].contains(task.sourceEvent ?? "") else { return false }
         let age = now.timeIntervalSince(task.updatedAt)
-        let limit = task.profile.kind == .doubao ? DoubaoTrajectory.staleAfter : unresolvedLimit
+        let limit = task.profile.kind.isPolledLocally ? DoubaoTrajectory.staleAfter : unresolvedLimit
         return age >= -5 && age <= limit
     }
 

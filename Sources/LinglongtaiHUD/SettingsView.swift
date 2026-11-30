@@ -191,6 +191,10 @@ struct AppSettingsView: View {
                                 Text("只读本地状态，需在 Grok Bot 里回复")
                                     .font(.system(size: 11)).foregroundStyle(.secondary)
                             }
+                            if kind == .antigravity {
+                                Text("只读本地状态，需在 Antigravity 里处理")
+                                    .font(.system(size: 11)).foregroundStyle(.secondary)
+                            }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         Spacer()

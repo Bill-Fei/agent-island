@@ -77,9 +77,56 @@ public enum ConversationTitles {
         return step == SQLITE_DONE ? titles : nil
     }
 
+    public static func antigravityDatabases(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> [URL] {
+        let gemini = home.appendingPathComponent(".gemini", isDirectory: true)
+        return ["antigravity", "antigravity-ide", "antigravity-cli"].map {
+            gemini.appendingPathComponent($0, isDirectory: true).appendingPathComponent("conversation_summaries.db")
+        }
+    }
+
+    /// Antigravity stores conversation display titles in `conversation_summaries.db`.
+    /// Only top-level conversations (`parent_conversation_id = '' AND nesting_depth = 0`)
+    /// are read; previews, workspace URIs and raw blobs are never queried.
+    public static func antigravitySnapshot(databases: [URL] = antigravityDatabases()) -> [String: String]? {
+        var titles: [String: String] = [:]
+        var openedAny = false
+        for database in databases {
+            guard FileManager.default.fileExists(atPath: database.path),
+                  (try? database.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink != true else { continue }
+            var connection: OpaquePointer?
+            guard sqlite3_open_v2(database.path, &connection, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK else {
+                if let connection { sqlite3_close(connection) }
+                continue
+            }
+            defer { sqlite3_close(connection) }
+            sqlite3_busy_timeout(connection, 100)
+            var query: OpaquePointer?
+            guard sqlite3_prepare_v2(
+                connection,
+                "SELECT conversation_id, title FROM conversation_summaries WHERE parent_conversation_id = '' AND nesting_depth = 0 ORDER BY last_modified_time DESC LIMIT 4096",
+                -1, &query, nil
+            ) == SQLITE_OK else { continue }
+            defer { sqlite3_finalize(query) }
+            var step = sqlite3_step(query)
+            while step == SQLITE_ROW {
+                defer { step = sqlite3_step(query) }
+                guard let rawIDPtr = sqlite3_column_text(query, 0),
+                      let titlePtr = sqlite3_column_text(query, 1) else { continue }
+                let id = String(cString: rawIDPtr)
+                guard clean(id) != nil, id.utf8.count <= 256,
+                      !id.contains("\n"), !id.contains("\r"),
+                      let displayTitle = clean(String(cString: titlePtr)) else { continue }
+                let key = sessionKey(provider: .antigravity, rawID: id)
+                if titles[key] == nil { titles[key] = displayTitle }
+            }
+            if step == SQLITE_DONE { openedAny = true }
+        }
+        return openedAny ? titles : nil
+    }
+
     public static func display(task: AgentTask, titles: [String: String]) -> String {
-        let generic = ["Codex 会话", "Claude Code 会话", "Claude 会话", "WorkBuddy 会话", "豆包 Agent 会话", "豆包 会话"]
-        if task.profile.kind == .codex || ([AgentKind.workBuddy, .claude].contains(task.profile.kind) && generic.contains(task.title)),
+        let generic = ["Codex 会话", "Claude Code 会话", "Claude 会话", "WorkBuddy 会话", "豆包 Agent 会话", "豆包 会话", "Antigravity 会话"]
+        if task.profile.kind == .codex || ([AgentKind.workBuddy, .claude, .antigravity].contains(task.profile.kind) && generic.contains(task.title)),
            let session = task.sessionID, let title = titles[session] { return title }
         if generic.contains(task.title) {
             let identity = task.sessionID.map { String($0.suffix(6)) } ?? String(task.id.uuidString.prefix(6))

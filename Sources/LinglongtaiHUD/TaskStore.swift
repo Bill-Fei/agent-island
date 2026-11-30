@@ -352,6 +352,7 @@ final class TaskStore: ObservableObject {
     private let checkpointQueue = DispatchQueue(label: "com.billfei.linglongtai.checkpoint", qos: .utility)
     private var doubaoTracker = DoubaoTracker()
     private var grokBotTracker = GrokBotTracker()
+    private var antigravityTracker = AntigravityTracker()
     private var claudeChatObserver: ClaudeChatObserver?
     private var claudeChatTaskIDs: [String: UUID] = [:]
     private var lastDoubaoPoll = Date.distantPast
@@ -829,7 +830,7 @@ final class TaskStore: ObservableObject {
     func connectionLabel(for kind: AgentKind) -> String {
         // Doubao has no hook to call back from; its state arrives by trajectory.
         if kind == .doubao { return "读本地轨迹" }
-        if kind == .grokBot { return "读本地状态" }
+        if kind == .grokBot || kind == .antigravity { return "读本地状态" }
         return connections[kind.rawValue] == nil ? "未收到回调" : "收到过回调"
     }
 
@@ -1400,8 +1401,9 @@ final class TaskStore: ObservableObject {
         }
     }
 
-    /// Doubao and Grok Bot expose no hook, so their local records are polled
-    /// instead. Acceptance runs are in-memory only and never read the personal directory.
+    /// Doubao, Grok Bot and Antigravity expose no observer hook, so their local
+    /// records are polled instead. Acceptance runs are in-memory only and never
+    /// read the personal directory.
     private func consumeDoubaoTrajectories(force: Bool = false) {
         guard !isIsolatedRun, !demoPreviewActive, !doubaoPollInFlight else { return }
         let current = now()
@@ -1410,20 +1412,23 @@ final class TaskStore: ObservableObject {
         doubaoPollInFlight = true
         let tracker = doubaoTracker
         let grokTracker = grokBotTracker
+        let agyTracker = antigravityTracker
         Task { @MainActor [weak self] in
             let result = await Task.detached(priority: .utility) {
                 var tracker = tracker
                 var grokTracker = grokTracker
-                let events = tracker.poll(now: current) + grokTracker.poll(now: current)
-                return (tracker, grokTracker, events)
+                var agyTracker = agyTracker
+                let events = tracker.poll(now: current) + grokTracker.poll(now: current) + agyTracker.poll(now: current)
+                return (tracker, grokTracker, agyTracker, events)
             }.value
             guard let self else { return }
             self.doubaoTracker = result.0
             self.grokBotTracker = result.1
+            self.antigravityTracker = result.2
             self.doubaoPollInFlight = false
-            guard !result.2.isEmpty else { return }
+            guard !result.3.isEmpty else { return }
             var didChange = false
-            for event in result.2 { didChange = self.apply(event, observedOngoing: true) || didChange }
+            for event in result.3 { didChange = self.apply(event, observedOngoing: true) || didChange }
             if didChange {
                 self.saveTasksInBackground()
                 self.refreshPresentation()
@@ -1540,7 +1545,7 @@ final class TaskStore: ObservableObject {
                 if let value = event.colorHex { task.colorHex = value }
                 task.source = .liveEvent
                 task.updatedAt = eventDate
-                task.recordToolEvent(event)
+                if let steps = event.toolSteps { task.toolSteps = steps } else { task.recordToolEvent(event) }
                 if event.sourceEvent == "PermissionRequest" {
                     // A new check cannot inherit the previous tool's approval.
                     task.approvalRequestID = event.approvalRequestID
@@ -1585,7 +1590,7 @@ final class TaskStore: ObservableObject {
                     sessionID: event.sessionID,
                     turnID: event.turnID
                 )
-                task.recordToolEvent(event)
+                if let steps = event.toolSteps { task.toolSteps = steps } else { task.recordToolEvent(event) }
                 task.approvalRequestID = event.approvalRequestID
                 tasks.append(task)
             }
@@ -1796,7 +1801,7 @@ final class TaskStore: ObservableObject {
     }
 
     /// Sources that report they cannot resolve a turn; shown as 结果未知.
-    private static let unknownResultEvents: Set<String> = ["DoubaoSilent", "DoubaoAbandoned", "GrokBotSilent", "AmbiguousTurn", "ClaudeChatUnknown", "CodexUnconfirmed"]
+    private static let unknownResultEvents: Set<String> = ["DoubaoSilent", "DoubaoAbandoned", "GrokBotSilent", "AntigravitySilent", "AmbiguousTurn", "ClaudeChatUnknown", "CodexUnconfirmed"]
 
     /// Started, without terminal evidence, and not reported unknown. Hook
     /// providers stay quiet during long tool runs, so silence alone does not

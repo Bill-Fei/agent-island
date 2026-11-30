@@ -10,12 +10,12 @@ public struct ToolStep: Codable, Equatable, Identifiable, Sendable {
 
     public static func label(for name: String?) -> String {
         switch name {
-        case "Bash", "exec_command", "shell", "shell_command": return "执行命令"
-        case "Read", "read_file": return "读取文件"
-        case "Write", "Edit", "apply_patch": return "编辑文件"
-        case "Grep", "Glob": return "检索文件"
-        case "WebSearch", "web_search": return "搜索资料"
-        case "WebFetch": return "读取网页"
+        case "Bash", "exec_command", "shell", "shell_command", "run_command", "manage_task": return "执行命令"
+        case "Read", "read_file", "read_resource", "list_resources": return "读取文件"
+        case "Write", "Edit", "apply_patch", "write_file", "edit_file": return "编辑文件"
+        case "Grep", "Glob", "grep_search", "find_by_name": return "检索文件"
+        case "WebSearch", "web_search", "search_web", "search_marketplace": return "搜索资料"
+        case "WebFetch", "read_url_content": return "读取网页"
         default: return "工具调用"
         }
     }
