@@ -81,6 +81,10 @@
 "Antigravity Agent" = "Antigravity Agent";
 "Antigravity 会话" = "Antigravity session";
 "只读本地状态，需在 Antigravity 里处理" = "Read-only local status; handle in Antigravity";
+"读本地状态；越出沙盒命令支持岛上单次审批" = "Reads local status; one-time island approval for unsandboxed commands";
+"在 Antigravity 里处理" = "Handle in Antigravity";
+"已在灵动岛允许，继续执行" = "Allowed on the island; continuing";
+"已在灵动岛拒绝，等待应用继续" = "Denied on the island; waiting for the app";
 "Antigravity 等你批准 · 请回应用处理" = "Antigravity is waiting for your approval · handle in the app";
 "Antigravity 等你回答 · 请回应用处理" = "Antigravity is waiting for your reply · handle in the app";
 "已收到你的请求，正在处理" = "Received your request; working on it";

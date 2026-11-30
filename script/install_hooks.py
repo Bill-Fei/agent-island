@@ -21,7 +21,9 @@ PROVIDERS = {
 
 # Hook timeouts above each relay's own deadline (ApprovalRelay.lifetime). Codex
 # shows its own card only after the hook returns, so its relay is short.
-RELAY_TIMEOUTS = {"claude": 50, "codex": 30}
+RELAY_TIMEOUTS = {"claude": 50, "codex": 30, "antigravity": 35}
+ANTIGRAVITY_HOOK_NAME = "linglongtai-approval"
+ANTIGRAVITY_CONFIG = ".gemini/config/hooks.json"
 
 
 def owned_command(value, provider, support):
@@ -69,8 +71,8 @@ def main():
     parser.add_argument("--binary", required=True, type=Path)
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--uninstall", action="store_true")
-    parser.add_argument("--approval-relay", action="store_true", help="Opt in to single-use island approval (Claude Code, Codex); other providers remain observers")
-    parser.add_argument("--providers", nargs="+", choices=list(PROVIDERS), default=list(PROVIDERS))
+    parser.add_argument("--approval-relay", action="store_true", help="Opt in to single-use island approval (Claude Code, Codex, Antigravity); other providers remain observers")
+    parser.add_argument("--providers", nargs="+", choices=list(PROVIDERS) + ["antigravity"], default=list(PROVIDERS))
     args = parser.parse_args()
     task_home = Path.home()
     support = task_home / "Library/Application Support/LinglongtaiHUD"
@@ -86,6 +88,53 @@ def main():
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     plans = []
     for provider in args.providers:
+        if provider == "antigravity":
+            config = task_home / ANTIGRAVITY_CONFIG
+            check_path(config)
+            if config.is_symlink():
+                raise ValueError(f"Refusing to replace symlink: {config}")
+            original = config.read_bytes() if config.exists() else None
+            settings = json.loads(original) if original is not None else {}
+            if not isinstance(settings, dict):
+                raise ValueError(f"Expected a JSON object: {config}")
+            for hook_name, hook_cfg in list(settings.items()):
+                if not isinstance(hook_cfg, dict):
+                    continue
+                pre_tool = hook_cfg.get("PreToolUse")
+                if not isinstance(pre_tool, list):
+                    continue
+                kept_groups = []
+                for group in pre_tool:
+                    if not isinstance(group, dict) or not isinstance(group.get("hooks"), list):
+                        raise ValueError(f"Unexpected Antigravity hook group: {config}, {hook_name}")
+                    new_group = dict(group)
+                    new_group["hooks"] = [h for h in group["hooks"] if not owned_command(h.get("command"), "antigravity", support)]
+                    if new_group["hooks"]:
+                        kept_groups.append(new_group)
+                if kept_groups:
+                    hook_cfg["PreToolUse"] = kept_groups
+                else:
+                    hook_cfg.pop("PreToolUse", None)
+                if hook_name == ANTIGRAVITY_HOOK_NAME and not hook_cfg:
+                    settings.pop(hook_name, None)
+            if not args.uninstall:
+                if args.approval_relay:
+                    command = shlex.quote(str(installed_binary)) + " hook --provider antigravity --approval-relay"
+                    settings[ANTIGRAVITY_HOOK_NAME] = {
+                        "PreToolUse": [{
+                            "matcher": "run_command",
+                            "hooks": [{"type": "command", "command": command, "timeout": RELAY_TIMEOUTS["antigravity"]}],
+                        }]
+                    }
+                    action_desc = "merge PreToolUse approval relay (run_command)"
+                else:
+                    action_desc = "skip hook (state is read locally; pass --approval-relay for PreToolUse approval)"
+            else:
+                action_desc = "remove PreToolUse approval relay"
+            updated = (json.dumps(settings, ensure_ascii=False, indent=2) + "\n").encode()
+            plans.append((config, original, updated))
+            print(f"antigravity: {config}; {action_desc}")
+            continue
         relative, events = PROVIDERS[provider]
         config = task_home / relative
         check_path(config)
@@ -148,16 +197,34 @@ def main():
         for _, original, _ in plans:
             if original is None:
                 continue
-            original_hooks = json.loads(original).get("hooks", {})
+            original_obj = json.loads(original)
             for provider in args.providers:
-                for groups in original_hooks.values():
-                    for group in groups:
-                        for hook in group.get("hooks", []):
-                            command = hook.get("command", "")
-                            if owned_command(command, provider, support):
-                                name = Path(shlex.split(command)[0]).name
-                                if name != "linglongtaictl":
-                                    aliases.add(name)
+                if provider == "antigravity":
+                    for hook_cfg in original_obj.values():
+                        if not isinstance(hook_cfg, dict):
+                            continue
+                        for groups in hook_cfg.values():
+                            if not isinstance(groups, list):
+                                continue
+                            for group in groups:
+                                if not isinstance(group, dict):
+                                    continue
+                                for hook in group.get("hooks", []):
+                                    command = hook.get("command", "")
+                                    if owned_command(command, provider, support):
+                                        name = Path(shlex.split(command)[0]).name
+                                        if name != "linglongtaictl":
+                                            aliases.add(name)
+                else:
+                    original_hooks = original_obj.get("hooks", {})
+                    for groups in original_hooks.values():
+                        for group in groups:
+                            for hook in group.get("hooks", []):
+                                command = hook.get("command", "")
+                                if owned_command(command, provider, support):
+                                    name = Path(shlex.split(command)[0]).name
+                                    if name != "linglongtaictl":
+                                        aliases.add(name)
         for name in aliases:
             if not isinstance(name, str) or not re.fullmatch(r"linglongtaictl-[0-9a-f]{16}", name):
                 raise ValueError("Invalid legacy bridge registry")

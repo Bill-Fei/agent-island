@@ -4,13 +4,21 @@ import Darwin
 /// Opt-in, one-shot PermissionRequest relay. Never grants standing permissions.
 /// Context is local, private, short-lived and excluded from the event journal.
 public enum ApprovalRelay {
-    /// Claude Code only; hook callers must explicitly opt in. Other providers
+    /// Opt-in providers supporting single-use island approval; other providers
     /// remain observation-only, and no standing permissions are returned.
-    public static func supports(_ provider: AgentKind) -> Bool { provider == .claude || provider == .codex }
+    public static func supports(_ provider: AgentKind) -> Bool {
+        provider == .claude || provider == .codex || provider == .antigravity
+    }
 
     /// Codex shows its own card only after every PermissionRequest hook has
-    /// returned, so an unanswered island request must hand over quickly.
-    public static func lifetime(for provider: AgentKind) -> TimeInterval { provider == .codex ? 20 : 45 }
+    /// returned; Antigravity hands back after 30s so PreToolUse can ask in app.
+    public static func lifetime(for provider: AgentKind) -> TimeInterval {
+        switch provider {
+        case .codex: return 20
+        case .antigravity: return 30
+        default: return 45
+        }
+    }
 
     /// SDK hosts such as Claude Desktop (`claude-desktop*`) run this hook for
     /// every permission check, including tools they then approve themselves;
@@ -83,6 +91,60 @@ public enum ApprovalRelay {
                        expiresAt: now.addingTimeInterval(lifetime(for: provider)), processID: getpid(),
                        hostSessionID: host, toolName: host == nil ? nil : tool, createdAt: now,
                        sessionKey: SiblingDecision.key(input["session_id"] as? String))
+    }
+
+    /// Builds a single-use approval request for Antigravity `PreToolUse` calls
+    /// that explicitly ask to run outside the sandbox (`BypassSandbox == true`).
+    public static func makeAntigravityRequest(payload: Data, event: AgentEvent, now: Date = Date()) -> Request? {
+        guard let taskID = event.id, event.type == "upsert", event.status == .waiting,
+              event.requiresApproval == true, event.sourceEvent == "PermissionRequest",
+              let provider = event.agent.map(AgentKind.resolve), provider == .antigravity,
+              payload.count <= 1_048_576,
+              let input = try? JSONSerialization.jsonObject(with: payload) as? [String: Any],
+              input["hookEventName"] as? String == "PreToolUse",
+              let toolCall = input["toolCall"] as? [String: Any],
+              toolCall["name"] as? String == "run_command",
+              let args = toolCall["args"] as? [String: Any],
+              (args["BypassSandbox"] as? Bool) == true,
+              let commandLine = args["CommandLine"] as? String,
+              !commandLine.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              commandLine.utf8.count <= 8_192 else { return nil }
+
+        let workspaceFirst = (input["workspacePaths"] as? [String])?.first
+        let cwdCandidates = [input["cwd"] as? String, workspaceFirst]
+        let cwd = cwdCandidates.compactMap { $0 }
+            .first { !$0.isEmpty && $0.hasPrefix("/") && $0.count <= 1_024 }
+            ?? FileManager.default.homeDirectoryForCurrentUser.path
+
+        var arguments: [String: Any] = ["command": commandLine, "bypass_sandbox": true]
+        if let summary = args["toolSummary"] as? String,
+           !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           summary.count <= 256 {
+            arguments["summary"] = summary
+        }
+
+        guard let data = try? JSONSerialization.data(
+            withJSONObject: ["tool": "run_command", "working_directory": cwd, "arguments": arguments],
+            options: [.sortedKeys, .prettyPrinted, .withoutEscapingSlashes]
+        ),
+              data.count <= 8_192,
+              let context = String(data: data, encoding: .utf8),
+              !context.isEmpty,
+              context.range(of: sensitivePattern, options: .regularExpression) == nil else { return nil }
+
+        return Request(
+            id: UUID(),
+            taskID: taskID,
+            provider: .antigravity,
+            tool: ToolStep.label(for: "run_command"),
+            context: context,
+            expiresAt: now.addingTimeInterval(lifetime(for: .antigravity)),
+            processID: getpid(),
+            hostSessionID: nil,
+            toolName: "run_command",
+            createdAt: now,
+            sessionKey: SiblingDecision.key(input["conversationId"] as? String)
+        )
     }
 
     /// Credential-shaped content only. Plain words are not enough: code edits

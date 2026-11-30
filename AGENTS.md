@@ -52,12 +52,12 @@ Grok Bot（bundle id 确实是 `com.anysphere.sand`）同样没有 Hook、没有
 
 ## Antigravity 数据源（已接入，不要重复实现）
 
-Google Antigravity（`com.google.antigravity` / `com.google.antigravity-ide`）走只读本地 SQLite + 元数据轮询，不修改 `~/.gemini/config/hooks.json`（Antigravity 的 `PreToolUse` Hook 强制要求返回 `allow/deny/ask` 权限决定，写入会干扰用户原有权限策略）。
+Google Antigravity（`com.google.antigravity` / `com.google.antigravity-ide`）的运行状态与会话标题走只读本地 SQLite + 元数据轮询；单次审批则通过可选装的 `~/.gemini/config/hooks.json` `PreToolUse` 桥接显式开启。
 
-- 实现在 `Sources/LinglongtaiShared/AntigravityActivity.swift`，与豆包、Grok Bot 共用 `consumeDoubaoTrajectories()` 的 3 秒轮询；会话标题在 `ConversationTitles.antigravitySnapshot()` 读取。
+- 状态轮询：实现在 `Sources/LinglongtaiShared/AntigravityActivity.swift`，与豆包、Grok Bot 共用 `consumeDoubaoTrajectories()` 的 3 秒轮询；会话标题在 `ConversationTitles.antigravitySnapshot()` 读取。
 - 扫描 `~/.gemini/antigravity`、`~/.gemini/antigravity-ide`、`~/.gemini/antigravity-cli` 下的 `conversation_summaries.db`（仅顶层会话 `parent_conversation_id = '' AND nesting_depth = 0`，过滤子代理）、`conversations/<id>.db` 的整数状态列（`idx, step_type, status`，其中 `status = 9` 对应待用户批准/回答）以及 `transcript.jsonl` 的工具名分类。
-- 提示词、回复正文、思考过程、文件路径、命令参数与工作区 URI 一律不读入模型、不存、不落日志。
-- 单向只读：待批准或待回答时在岛上提示「等你批准」，点击回到 Antigravity 处理，不在岛上回写权限决定。
+- 提示词、回复正文、思考过程、文件路径、命令参数与工作区 URI 一律不进入持久化任务或事件日志。
+- 单次审批中继（可选）：`script/install_hooks.py --providers antigravity --approval-relay --apply` 写入 `linglongtai-approval` `PreToolUse`（`matcher: "run_command"`）。仅拦截 `BypassSandbox: true` 且非敏感参数的命令，30 秒无人响应或 HUD 不活跃时回传 `{"decision":"ask"}` 退回 Antigravity；常规沙盒命令原样放行 `{}`；跨工作区文件白名单与提问仍回 Antigravity 处理。
 
 ## 协作边界
 

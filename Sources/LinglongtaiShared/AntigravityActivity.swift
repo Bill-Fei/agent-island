@@ -396,6 +396,94 @@ public enum AntigravityActivity {
         return (tools, latestModel)
     }
 
+    public struct TurnIdentity: Sendable, Equatable {
+        public let sessionID: String
+        public let turnID: String
+        public let taskID: UUID
+
+        public init(sessionID: String, turnID: String, taskID: UUID) {
+            self.sessionID = sessionID
+            self.turnID = turnID
+            self.taskID = taskID
+        }
+    }
+
+    public static func inferSurfaceRoot(fromPath path: String?) -> URL? {
+        guard let path, !path.isEmpty, path.hasPrefix("/") else { return nil }
+        var current = URL(fileURLWithPath: path)
+        while current.path != "/" {
+            if current.lastPathComponent == "brain" {
+                let parent = current.deletingLastPathComponent()
+                guard let values = try? parent.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+                      values.isDirectory == true, values.isSymbolicLink != true else { return nil }
+                return parent
+            }
+            current.deleteLastPathComponent()
+        }
+        return nil
+    }
+
+    private static func orderedRoots(preferredRoot: URL?, roots: [URL]) -> [URL] {
+        var result: [URL] = []
+        var seen: Set<String> = []
+        for candidate in [preferredRoot].compactMap({ $0 }) + roots {
+            let standardized = candidate.standardizedFileURL
+            if seen.insert(standardized.path).inserted {
+                result.append(standardized)
+            }
+        }
+        return result
+    }
+
+    public static func isSubagent(
+        conversationID: String,
+        preferredRoot: URL? = nil,
+        roots: [URL] = defaultRoots
+    ) -> Bool {
+        guard isValidConversationID(conversationID) else { return false }
+        for root in orderedRoots(preferredRoot: preferredRoot, roots: roots) {
+            guard (try? root.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink != true else { continue }
+            let dbURL = root.appendingPathComponent("conversation_summaries.db")
+            guard isSafeRegularFile(dbURL) else { continue }
+            var connection: OpaquePointer?
+            guard sqlite3_open_v2(dbURL.path, &connection, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK else {
+                if let connection { sqlite3_close(connection) }
+                continue
+            }
+            defer { sqlite3_close(connection) }
+            sqlite3_busy_timeout(connection, 100)
+            var query: OpaquePointer?
+            let sql = "SELECT parent_conversation_id, nesting_depth FROM conversation_summaries WHERE conversation_id = ? LIMIT 1"
+            guard sqlite3_prepare_v2(connection, sql, -1, &query, nil) == SQLITE_OK else { continue }
+            defer { sqlite3_finalize(query) }
+            sqlite3_bind_text(query, 1, conversationID, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+            if sqlite3_step(query) == SQLITE_ROW {
+                let parent = sqlite3_column_text(query, 0).map { String(cString: $0) } ?? ""
+                let depth = Int(sqlite3_column_int(query, 1))
+                return !parent.isEmpty || depth > 0
+            }
+        }
+        return false
+    }
+
+    public static func currentTurnIdentity(
+        conversationID: String,
+        preferredRoot: URL? = nil,
+        roots: [URL] = defaultRoots
+    ) -> TurnIdentity {
+        let sessionID = ConversationTitles.sessionKey(provider: .antigravity, rawID: conversationID)
+        var turnKey = "step:0"
+        for root in orderedRoots(preferredRoot: preferredRoot, roots: roots) {
+            if let found = readCurrentTurnSteps(root: root, conversationID: conversationID) {
+                turnKey = "step:\(found.userStepIdx)"
+                break
+            }
+        }
+        let turnID = "t_" + IdentityDigest.digest(namespace: "antigravity-turn-v1", components: [sessionID, turnKey])
+        let taskID = IdentityDigest.uuid(namespace: "antigravity-task-v1", components: [sessionID, turnID])
+        return TurnIdentity(sessionID: sessionID, turnID: turnID, taskID: taskID)
+    }
+
     static func observation(from summary: SummaryRow) -> Observation? {
         if let turnSteps = readCurrentTurnSteps(root: summary.root, conversationID: summary.conversationID) {
             let meta = readTranscriptMetadata(

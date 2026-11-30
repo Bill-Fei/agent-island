@@ -51,7 +51,7 @@ struct ApprovalReviewView: View {
                 Text("1/\(queue)").font(.system(size: 11, weight: .medium, design: .rounded))
                     .monospacedDigit().foregroundStyle(.white.opacity(0.55))
             }
-            if isPending { ApprovalCountdownRing(expiresAt: request.expiresAt) }
+            if isPending { ApprovalCountdownRing(expiresAt: request.expiresAt, total: ApprovalRelay.lifetime(for: request.provider)) }
         }
     }
 
@@ -234,7 +234,7 @@ private struct ApprovalHoldButton: View {
 /// Seconds left before the request falls back to the app; red for the last ten.
 struct ApprovalCountdownRing: View {
     let expiresAt: Date
-    static let total: TimeInterval = 45
+    var total: TimeInterval = 45
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 0.5)) { context in
@@ -242,7 +242,7 @@ struct ApprovalCountdownRing: View {
             let tint = remaining <= 10 ? Color(red: 1.0, green: 0.42, blue: 0.38) : Color(red: 1.0, green: 0.74, blue: 0.28)
             ZStack {
                 Circle().stroke(Color.white.opacity(0.14), lineWidth: 2.5)
-                Circle().trim(from: 0, to: min(1, remaining / Self.total))
+                Circle().trim(from: 0, to: min(1, remaining / total))
                     .stroke(tint, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
                     .rotationEffect(.degrees(-90))
                 Text("\(Int(remaining.rounded(.up)))")

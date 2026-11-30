@@ -155,4 +155,61 @@ func runAntigravityRevisionChecks(check: (String, Bool) -> Void) {
     let childSession = ConversationTitles.sessionKey(provider: .antigravity, rawID: childID)
     check("agy: title resolver reads top-level display title and skips subagent",
           titles[expectedSession] == "真实 Antigravity 标题" && titles[childSession] == nil)
+
+    // Approval relay checks for Antigravity BypassSandbox run_command.
+    check("agy: ApprovalRelay supports Antigravity with 30s lifetime",
+          ApprovalRelay.supports(.antigravity) && ApprovalRelay.lifetime(for: .antigravity) == 30)
+    check("agy: inferSurfaceRoot locates surface root from transcript path",
+          AntigravityActivity.inferSurfaceRoot(fromPath: logDir.appendingPathComponent("transcript.jsonl").path) == base.standardizedFileURL)
+    check("agy: isSubagent distinguishes top-level and child conversations",
+          !AntigravityActivity.isSubagent(conversationID: convID, preferredRoot: base, roots: []) &&
+          AntigravityActivity.isSubagent(conversationID: childID, preferredRoot: base, roots: []))
+
+    let identity = AntigravityActivity.currentTurnIdentity(conversationID: convID, preferredRoot: base, roots: [])
+    if let first = events.first {
+        check("agy: currentTurnIdentity matches tracker event task and turn identity",
+              identity.sessionID == first.sessionID && identity.turnID == first.turnID && identity.taskID == first.id)
+    }
+
+    func agyHookData(
+        tool: String = "run_command",
+        bypass: Any? = true,
+        command: String = "rm -rf /tmp/agy-fixture",
+        cwd: String = "/tmp/agy-workspace"
+    ) -> Data {
+        var args: [String: Any] = ["CommandLine": command, "toolSummary": "Clean temp fixture"]
+        if let bypass { args["BypassSandbox"] = bypass }
+        let payload: [String: Any] = [
+            "hookEventName": "PreToolUse",
+            "conversationId": convID,
+            "cwd": cwd,
+            "toolCall": ["id": "tc_1", "name": tool, "args": args]
+        ]
+        return (try? JSONSerialization.data(withJSONObject: payload)) ?? Data()
+    }
+    let approvalEvent = AgentEvent(
+        type: "upsert", id: identity.taskID, agent: AgentKind.antigravity.displayName,
+        status: .waiting, requiresApproval: true, createdAt: now,
+        sourceEvent: "PermissionRequest", sessionID: identity.sessionID, turnID: identity.turnID
+    )
+    if let request = ApprovalRelay.makeAntigravityRequest(payload: agyHookData(), event: approvalEvent, now: now) {
+        let fields = ApprovalShortcut.fields(fromContext: request.context) ?? []
+        check("agy: BypassSandbox run_command creates 30s request with leading command and risk label",
+              request.provider == .antigravity &&
+              request.expiresAt.timeIntervalSince(now) == 30 &&
+              fields.first?.key == "command" &&
+              ApprovalRisk.labels(in: fields).contains("递归删除"))
+    } else {
+        check("agy: BypassSandbox run_command creates request", false)
+    }
+    check("agy: sandboxed or missing BypassSandbox commands never create approval requests",
+          ApprovalRelay.makeAntigravityRequest(payload: agyHookData(bypass: false), event: approvalEvent, now: now) == nil &&
+          ApprovalRelay.makeAntigravityRequest(payload: agyHookData(bypass: nil), event: approvalEvent, now: now) == nil)
+    check("agy: non-run_command tools never create approval requests",
+          ApprovalRelay.makeAntigravityRequest(payload: agyHookData(tool: "read_file"), event: approvalEvent, now: now) == nil)
+    check("agy: sensitive or oversized commands are excluded from island approval",
+          ApprovalRelay.makeAntigravityRequest(payload: agyHookData(command: "cat .env.local"), event: approvalEvent, now: now) == nil &&
+          ApprovalRelay.makeAntigravityRequest(payload: agyHookData(command: "export API_KEY=secret123"), event: approvalEvent, now: now) == nil &&
+          ApprovalRelay.makeAntigravityRequest(payload: agyHookData(command: "echo sk-abcdefghijklmnopqrstu"), event: approvalEvent, now: now) == nil &&
+          ApprovalRelay.makeAntigravityRequest(payload: agyHookData(command: String(repeating: "x", count: 8_193)), event: approvalEvent, now: now) == nil)
 }
