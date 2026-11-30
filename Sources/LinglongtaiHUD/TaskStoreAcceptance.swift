@@ -796,9 +796,9 @@ enum TaskStoreAcceptance {
                   !store.needsUserAttention(task) && store.waitingCount == 0 &&
                   store.mediumStatusText == "在 App 里处理")
         }
-        check("release store: approval support is limited to Claude Code, Codex and Antigravity",
-              ApprovalRelay.supports(.claude) && ApprovalRelay.supports(.codex) && ApprovalRelay.supports(.antigravity) &&
-              !ApprovalRelay.supports(.workBuddy) && !ApprovalRelay.supports(.doubao) && !ApprovalRelay.supports(.grokBot))
+        check("release store: approval support is limited to Claude Code and Codex",
+              ApprovalRelay.supports(.claude) && ApprovalRelay.supports(.codex) &&
+              !ApprovalRelay.supports(.workBuddy) && !ApprovalRelay.supports(.doubao) && !ApprovalRelay.supports(.grokBot) && !ApprovalRelay.supports(.antigravity))
         store.clearAllTasks()
     }
 

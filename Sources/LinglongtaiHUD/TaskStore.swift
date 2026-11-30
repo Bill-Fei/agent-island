@@ -749,7 +749,6 @@ final class TaskStore: ObservableObject {
                 (claudeNotificationStarts[task.id] ?? task.updatedAt).addingTimeInterval(Self.notificationSettleDelay),
                 task.updatedAt.addingTimeInterval(Self.codexPromptSettleDelay),
                 task.updatedAt.addingTimeInterval(ApprovalRelay.lifetime(for: .codex) + 0.1),
-                task.updatedAt.addingTimeInterval(ApprovalRelay.lifetime(for: .antigravity) + 0.1),
                 approvalRequestStarts.values.map { $0.addingTimeInterval(Self.approvalSettleDelay) }.min() ?? .distantFuture,
                 task.updatedAt.addingTimeInterval(120),
                 task.updatedAt.addingTimeInterval(DoubaoTrajectory.staleAfter),
@@ -1521,14 +1520,6 @@ final class TaskStore: ObservableObject {
             let eventDate = event.createdAt ?? .distantPast
             if let index = tasks.firstIndex(where: { $0.id == id }) {
                 var task = tasks[index]
-                if task.profile.kind == .antigravity,
-                   let liveApprovalID = task.approvalRequestID,
-                   ApprovalRelay.pending(liveApprovalID, taskID: id, now: now()) != nil,
-                   ["AntigravityTurn", "AntigravityWaiting"].contains(event.sourceEvent ?? "") {
-                    if let steps = event.toolSteps { tasks[index].toolSteps = steps }
-                    if let model = event.model { tasks[index].model = model }
-                    return false
-                }
                 if task.sourceEvent == "CodexRolloutEnded",
                    ![AgentTaskStatus.completed, .cancelled, .failed].contains(event.status ?? .running) { return false }
                 guard eventDate >= task.updatedAt || !task.source.isLive else { return false }

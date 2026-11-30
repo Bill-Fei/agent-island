@@ -9,7 +9,7 @@ public enum ApprovalRisk {
     }
 
     private static let rules: [(label: String, pattern: String)] = [
-        ("递归删除", "(?i)\\brm\\s+(-[a-z]*[rf][a-z]*\\s+)+"),
+        ("递归删除", "(?i)\\brm\\s+(?:(?:-[a-z]+|--[a-z][a-z-]*)\\s+)*(-[a-z]*r[a-z]*|--recursive)\\b"),
         ("管理员权限", "(?i)\\b(sudo|doas)\\b"),
         ("强制推送", "(?i)\\bgit\\s+push\\b[^\\n;|&]*\\s(--force(-with-lease)?|-f)\\b"),
         ("丢弃本地改动", "(?i)\\bgit\\s+(reset\\s+--hard|clean\\s+-[a-z]*f|checkout\\s+--\\s)"),

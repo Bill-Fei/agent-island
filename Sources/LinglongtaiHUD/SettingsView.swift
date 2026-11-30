@@ -192,7 +192,7 @@ struct AppSettingsView: View {
                                     .font(.system(size: 11)).foregroundStyle(.secondary)
                             }
                             if kind == .antigravity {
-                                Text("读本地状态；越出沙盒命令支持岛上单次审批")
+                                Text("只读本地状态，需在 Antigravity 里处理")
                                     .font(.system(size: 11)).foregroundStyle(.secondary)
                             }
                         }

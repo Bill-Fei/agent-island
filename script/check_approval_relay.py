@@ -244,55 +244,6 @@ with tempfile.TemporaryDirectory(prefix="island-approval-") as temporary:
     check("45-second timeout removes transient context", 43 <= time.monotonic() - began < 50 and not path.exists())
     check("trace explains a timeout release", trace(root)[-1]["stage"] == "released-expired")
 
-    # Antigravity PreToolUse (BypassSandbox: true run_command) checks.
-    def agy_payload(tool="run_command", bypass=True, command="printf agy-harmless-fixture"):
-        args = {"CommandLine": command, "toolSummary": "Run fixture"}
-        if bypass is not None:
-            args["BypassSandbox"] = bypass
-        return {
-            "hookEventName": "PreToolUse",
-            "conversationId": "f343e44a-7080-4e72-88b8-5a4ecee25b8c",
-            "cwd": "/tmp/agy-release-fixture",
-            "toolCall": {"id": "tc_agy_1", "name": tool, "args": args},
-        }
-
-    root = base / "agy-sandboxed"
-    proc = start(root, agy_payload(bypass=False), provider="antigravity", relay=True, hud=True)
-    check("antigravity sandboxed command passes through with empty JSON", json.loads(finish(proc)) == {})
-    check("antigravity sandboxed command creates no pending approval", not list((root / "pending-approvals").glob("*.json")))
-
-    root = base / "agy-no-relay"
-    proc = start(root, agy_payload(bypass=True), provider="antigravity", relay=False, hud=True)
-    check("antigravity without --approval-relay passes through with empty JSON", json.loads(finish(proc)) == {})
-
-    root = base / "agy-allow"
-    proc = start(root, agy_payload(bypass=True), provider="antigravity", relay=True, hud=True)
-    request = approve_pending(root, "allow")
-    out = json.loads(finish(proc))
-    check("antigravity allow outputs decision allow with no reason field", out == {"decision": "allow"} and "reason" not in out)
-    agy_events = [json.loads(line) for line in (root / "events.jsonl").read_text().splitlines()]
-    check("antigravity allow records PermissionRequest and AntigravityApprovalDelivered without leaking command",
-          agy_events[0].get("approvalRequestID") == request["id"]
-          and agy_events[-1].get("sourceEvent") == "AntigravityApprovalDelivered"
-          and "agy-harmless-fixture" not in (root / "events.jsonl").read_text())
-    check("antigravity allow leaves no pending approval", not list((root / "pending-approvals").glob("*.json")))
-
-    root = base / "agy-deny"
-    proc = start(root, agy_payload(bypass=True), provider="antigravity", relay=True, hud=True)
-    approve_pending(root, "deny")
-    out = json.loads(finish(proc))
-    check("antigravity deny outputs decision deny with non-empty reason",
-          out.get("decision") == "deny" and bool(out.get("reason")))
-
-    root = base / "agy-sensitive"
-    proc = start(root, agy_payload(bypass=True, command="cat .env.local"), provider="antigravity", relay=True, hud=True)
-    check("antigravity sensitive BypassSandbox command falls back to ask", json.loads(finish(proc)) == {"decision": "ask"})
-    check("antigravity sensitive command creates no pending approval", not list((root / "pending-approvals").glob("*.json")))
-
-    root = base / "agy-no-hud"
-    proc = start(root, agy_payload(bypass=True), provider="antigravity", relay=True, hud=False)
-    check("antigravity BypassSandbox without active HUD falls back to ask", json.loads(finish(proc)) == {"decision": "ask"})
-
     with heartbeat_lock:
         heartbeat_roots.clear()
-print(f"{checks} Claude/Antigravity permission checks passed (fixtures, not provider end-to-end)")
+print(f"{checks} Claude permission checks passed (fixtures, not provider end-to-end)")

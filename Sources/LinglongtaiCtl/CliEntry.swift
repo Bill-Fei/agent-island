@@ -231,10 +231,6 @@ struct LinglongtaiCtl {
             ApprovalRelay.cleanupHostSession(session)
         }
         let kind = AgentKind.resolve(provider)
-        if kind == .antigravity {
-            receiveAntigravityHook(input: input, args: args)
-            return
-        }
         var mapped = HookEventMapper.map(provider: kind, payload: input)
         // "帮我批准": Codex reviews this itself and never shows a card, so the
         // island shows the turn as running instead of asking for approval.
@@ -296,118 +292,6 @@ struct LinglongtaiCtl {
         }
     }
 
-    private static func writeAntigravityJSON(_ payload: [String: Any]) -> Bool {
-        guard let data = try? JSONSerialization.data(withJSONObject: payload),
-              let json = String(data: data, encoding: .utf8) else { return false }
-        print(json)
-        return fflush(stdout) == 0
-    }
-
-    private static func receiveAntigravityHook(input: Data, args: [String]) {
-        guard args.contains("--approval-relay"),
-              input.count <= 1_048_576,
-              let object = try? JSONSerialization.jsonObject(with: input) as? [String: Any],
-              object["hookEventName"] as? String == "PreToolUse",
-              let conversationID = object["conversationId"] as? String,
-              !conversationID.isEmpty, conversationID.utf8.count <= 128,
-              let toolCall = object["toolCall"] as? [String: Any],
-              toolCall["name"] as? String == "run_command",
-              let toolArgs = toolCall["args"] as? [String: Any] else {
-            _ = writeAntigravityJSON([:])
-            return
-        }
-        // Only intercept commands explicitly asking to bypass the sandbox;
-        // normal sandboxed commands pass through untouched.
-        guard (toolArgs["BypassSandbox"] as? Bool) == true else {
-            _ = writeAntigravityJSON([:])
-            return
-        }
-
-        let preferredRoot = AntigravityActivity.inferSurfaceRoot(
-            fromPath: (object["transcriptPath"] as? String) ?? (object["artifactDirectoryPath"] as? String)
-        )
-        if AntigravityActivity.isSubagent(conversationID: conversationID, preferredRoot: preferredRoot)
-            || !ApprovalRelay.hasActiveHUD {
-            _ = writeAntigravityJSON(["decision": "ask"])
-            return
-        }
-
-        let identity = AntigravityActivity.currentTurnIdentity(
-            conversationID: conversationID,
-            preferredRoot: preferredRoot
-        )
-        var event = AgentEvent(
-            type: "upsert",
-            id: identity.taskID,
-            agent: AgentKind.antigravity.displayName,
-            title: "Antigravity 会话",
-            status: .waiting,
-            detail: "正在核对工具权限",
-            model: AgentKind.antigravity.defaultModel,
-            requiresApproval: true,
-            colorHex: AgentKind.antigravity.colorHex,
-            createdAt: Date(),
-            sourceEvent: "PermissionRequest",
-            sessionID: identity.sessionID,
-            turnID: identity.turnID
-        )
-        guard let request = ApprovalRelay.makeAntigravityRequest(payload: input, event: event),
-              ApprovalRelay.publish(request) else {
-            _ = writeAntigravityJSON(["decision": "ask"])
-            return
-        }
-        event.approvalRequestID = request.id
-
-        var publishedEvent = false
-        withEventLock { fd in
-            guard var state = loadBridgeState(), recoverPending(&state, descriptor: fd) else { return }
-            HookHealth.record(provider: .antigravity, parsed: true, directory: LinglongtaiPaths.applicationSupport)
-            guard let data = encodedEvents([event]) else { return }
-            let offset = lseek(fd, 0, SEEK_END)
-            guard offset >= 0 else { return }
-            state.pending = PendingAppend(offset: offset, data: data)
-            guard saveBridgeState(state) else { return }
-            publishedEvent = recoverPending(&state, descriptor: fd)
-        }
-        guard publishedEvent else {
-            ApprovalRelay.cleanup(request.id)
-            _ = writeAntigravityJSON(["decision": "ask"])
-            return
-        }
-
-        guard let decision = ApprovalRelay.wait(for: request) else {
-            _ = writeAntigravityJSON(["decision": "ask"])
-            return
-        }
-
-        let decisionPayload: [String: Any]
-        let followUpDetail: String
-        switch decision {
-        case .allow:
-            // Antigravity rejects a `reason` key when decision is `allow`.
-            decisionPayload = ["decision": "allow"]
-            followUpDetail = "已在灵动岛允许，继续执行"
-        case .deny:
-            decisionPayload = ["decision": "deny", "reason": "Denied once in Agent Island"]
-            followUpDetail = "已在灵动岛拒绝，等待应用继续"
-        }
-        let flushed = writeAntigravityJSON(decisionPayload)
-        SiblingDecision.mark(request.sessionKey)
-        ApprovalTrace.record(request.id, flushed ? "decision-output" : "decision-output-failed")
-        append(AgentEvent(
-            type: "upsert",
-            id: identity.taskID,
-            agent: AgentKind.antigravity.displayName,
-            status: .running,
-            detail: followUpDetail,
-            requiresApproval: false,
-            createdAt: Date(),
-            sourceEvent: "AntigravityApprovalDelivered",
-            sessionID: identity.sessionID,
-            turnID: identity.turnID
-        ))
-    }
-
     private static func valueOption(_ key: String, _ args: [String]) -> String? {
         guard let index = args.firstIndex(of: key), args.indices.contains(index + 1) else { return nil }
         return args[index + 1]
@@ -427,6 +311,6 @@ struct LinglongtaiCtl {
         print("  update --id <UUID> [--status running|waiting|completed|failed] [--progress 0.6]")
         print("  finish|wait|fail|stop|delete --id <UUID>")
         print("  clear | list | emit '<AgentEvent JSON>'")
-        print("  hook --provider codex|claude|work-buddy|antigravity < hook-input.json")
+        print("  hook --provider codex|claude|work-buddy < hook-input.json")
     }
 }
