@@ -111,3 +111,16 @@ console.log('Site language tests passed: page tagging, language clicks, publish 
   assert.equal((await worker.fetch(new Request('https://agent-island.pages.dev/api/analytics/stats?token=wrong'), statEnv, ctx)).status, 401);
 }
 console.log('Site stats tests passed: recent-visits breakdown, token check.');
+
+// Static GitHub Pages mirror has no /api/analytics worker; skip POST requests on *.github.io.
+{
+  let requests = [];
+  const context = {navigator: {doNotTrack: '0'}, URL, URLSearchParams,
+    location: {protocol: 'https:', search: '', hostname: 'bill-fei.github.io'},
+    document: {referrer: '', documentElement: {lang: 'zh-CN'}, addEventListener: () => {}},
+    window: {SITE: {dmgUrl: 'download/Agent-Island-0.3.12.dmg'}},
+    fetch: (url, options) => {requests.push(JSON.parse(options.body)); return Promise.resolve()}};
+  vm.runInNewContext(browserCode, context);
+  assert.equal(requests.length, 0);
+}
+console.log('GitHub Pages host guard test passed.');

@@ -3,6 +3,7 @@
   'use strict';
   if (navigator.doNotTrack === '1' || navigator.globalPrivacyControl === true) return;
   if (!/^https?:$/.test(location.protocol)) return;
+  if (location.hostname.endsWith('.github.io')) return;
   const test = new URLSearchParams(location.search).get('analytics_test') === '1';
   // Which language version was viewed. The Chinese page reports '' so existing rows stay comparable.
   const page = document.documentElement?.lang?.startsWith('en') ? 'en' : '';
