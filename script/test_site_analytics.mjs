@@ -112,15 +112,48 @@ console.log('Site language tests passed: page tagging, language clicks, publish 
 }
 console.log('Site stats tests passed: recent-visits breakdown, token check.');
 
-// Static GitHub Pages mirror has no /api/analytics worker; skip POST requests on *.github.io.
+// GitHub Pages mirror: worker accepts CORS reports from https://bill-fei.github.io and frontend sends there.
 {
-  let requests = [];
+  const ghHeaders = {'Origin': 'https://bill-fei.github.io', 'Sec-Fetch-Site': 'cross-site', 'Content-Type': 'text/plain'};
+  const optRes = await worker.fetch(req(null, {'Origin': 'https://bill-fei.github.io'}, '/api/analytics', 'OPTIONS'), env, ctx);
+  assert.equal(optRes.status, 204);
+  assert.equal(optRes.headers.get('Access-Control-Allow-Origin'), 'https://bill-fei.github.io');
+
+  assert.equal((await worker.fetch(req(null, {'Origin': 'https://evil.example'}, '/api/analytics', 'OPTIONS'), env, ctx)).status, 403);
+  assert.equal((await worker.fetch(req({event: 'download_request', source: 'direct', test: true}), env, ctx)).status, 400);
+
+  for (const body of [
+    {event: 'page_view', target: '', source: 'bill-portfolio', test: true},
+    {event: 'click', target: 'download_hero', source: 'bill-portfolio', test: true},
+    {event: 'visible_time', bucket: '10_29s', source: 'bill-portfolio', test: true},
+    {event: 'download_request', target: 'installer', source: 'bill-portfolio', test: true}
+  ]) {
+    const res = await worker.fetch(req(body, ghHeaders), env, ctx);
+    assert.equal(res.status, 204);
+    assert.equal(res.headers.get('Access-Control-Allow-Origin'), 'https://bill-fei.github.io');
+  }
+  assert.equal(rows.at(-1)[1], 'download_request');
+  assert.equal(rows.at(-1)[2], 'installer');
+  assert.equal(rows.at(-1)[5], 'bill-portfolio');
+
+  let sent = [], listener;
   const context = {navigator: {doNotTrack: '0'}, URL, URLSearchParams,
-    location: {protocol: 'https:', search: '', hostname: 'bill-fei.github.io'},
-    document: {referrer: '', documentElement: {lang: 'zh-CN'}, addEventListener: () => {}},
+    location: {protocol: 'https:', origin: 'https://bill-fei.github.io', search: '?analytics_test=1', hostname: 'bill-fei.github.io'},
+    document: {referrer: 'https://bill-fei.github.io/bill-portfolio/', documentElement: {lang: 'zh-CN'}, addEventListener: (name, fn) => {listener = fn}},
     window: {SITE: {dmgUrl: 'download/Agent-Island-0.3.12.dmg'}},
-    fetch: (url, options) => {requests.push(JSON.parse(options.body)); return Promise.resolve()}};
+    fetch: (url, options) => {sent.push({url, headers: options.headers, body: JSON.parse(options.body)}); return Promise.resolve()}};
   vm.runInNewContext(browserCode, context);
-  assert.equal(requests.length, 0);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].url, 'https://agent-island.pages.dev/api/analytics');
+  assert.equal(sent[0].headers['Content-Type'], 'text/plain');
+  assert.equal(sent[0].body.event, 'page_view');
+  assert.equal(sent[0].body.source, 'bill-portfolio');
+
+  listener({target: {closest: () => ({id: 'dmgLink', getAttribute: () => null, classList: {contains: () => false}, matches: () => true})}});
+  assert.equal(sent.length, 3);
+  assert.equal(sent[1].body.event, 'click');
+  assert.equal(sent[1].body.target, 'download_section');
+  assert.equal(sent[2].body.event, 'download_request');
+  assert.equal(sent[2].body.target, 'installer');
 }
-console.log('GitHub Pages host guard test passed.');
+console.log('GitHub Pages cross-origin analytics tests passed.');

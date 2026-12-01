@@ -3,21 +3,37 @@
   'use strict';
   if (navigator.doNotTrack === '1' || navigator.globalPrivacyControl === true) return;
   if (!/^https?:$/.test(location.protocol)) return;
-  if (location.hostname.endsWith('.github.io')) return;
+  const isGithubPages = location.origin === 'https://bill-fei.github.io';
+  const ENDPOINT = isGithubPages ? 'https://agent-island.pages.dev/api/analytics' : '/api/analytics';
   const test = new URLSearchParams(location.search).get('analytics_test') === '1';
   // Which language version was viewed. The Chinese page reports '' so existing rows stay comparable.
   const page = document.documentElement?.lang?.startsWith('en') ? 'en' : '';
   function send(event, target = '', bucket = '') {
     let source = 'direct';
     try {
-      const host = new URL(document.referrer).hostname;
-      if (host !== location.hostname) {
+      const refUrl = new URL(document.referrer);
+      const host = refUrl.hostname;
+      if (host === location.hostname && refUrl.pathname.startsWith('/bill-portfolio')) {
+        source = 'bill-portfolio';
+      } else if (host !== location.hostname) {
         source = /(^|\.)(google\.[a-z.]+|bing\.com|baidu\.com|duckduckgo\.com)$/.test(host) ? 'search'
           : /(^|\.)(t\.co|twitter\.com|x\.com|weibo\.com|bilibili\.com|xiaohongshu\.com|zhihu\.com)$/.test(host) ? 'social' : host;
       }
     } catch { /* Direct visit or restricted referrer. */ }
     const body = JSON.stringify({ event, target, bucket, source, test });
-    fetch('/api/analytics', {
+    if (isGithubPages) {
+      if (typeof navigator.sendBeacon === 'function' && typeof Blob === 'function') {
+        try {
+          if (navigator.sendBeacon(ENDPOINT, new Blob([body], { type: 'text/plain' }))) return;
+        } catch { /* Fall back to CORS fetch. */ }
+      }
+      fetch(ENDPOINT, {
+        method: 'POST', mode: 'cors', credentials: 'omit', keepalive: true,
+        headers: { 'Content-Type': 'text/plain' }, body
+      }).catch(() => {});
+      return;
+    }
+    fetch(ENDPOINT, {
       method: 'POST', credentials: 'omit', keepalive: true,
       headers: { 'Content-Type': 'application/json' }, body
     }).catch(() => {}); // Analytics must never block navigation or downloads.
@@ -63,6 +79,7 @@
       if (blockedDownload) { send('click', 'download_blocked'); return; }
       send('click', element.id === 'dmgLink' ? 'download_section'
         : element.classList.contains('menubar-download') ? 'download_menu' : 'download_hero');
+      if (isGithubPages) send('download_request', 'installer');
     } else if (element.id === 'mirrorLink') send('click', 'download_mirror');
     else if (element.id === 'filmPlay') send('click', 'film_play');
     else if (element.id === 'sourceLink') send('click', 'source');

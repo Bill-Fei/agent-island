@@ -8,8 +8,19 @@ const SOURCES = new Set(['direct', 'search', 'social', 'other']);
 const ENGAGEMENT = new Set(['visible_time', 'scroll_depth', 'film_complete']);
 const VISIBLE_BUCKETS = new Set(['0_9s', '10_29s', '30_59s', '60s_plus']);
 const SCROLL_BUCKETS = new Set(['25', '50', '75', '100']);
+const ALLOWED_ORIGINS = new Set(['https://bill-fei.github.io']);
 const privateHeaders = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' };
-const reply = status => new Response(null, { status, headers: privateHeaders });
+function reply(status, corsOrigin = '') {
+  const headers = corsOrigin ? {
+    ...privateHeaders,
+    'Access-Control-Allow-Origin': corsOrigin,
+    'Vary': 'Origin',
+    'Access-Control-Allow-Methods': 'POST, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type',
+    'Access-Control-Max-Age': '86400'
+  } : privateHeaders;
+  return new Response(null, { status, headers });
+}
 function excluded(request) {
   return request.headers.get('DNT') === '1' || request.headers.get('Sec-GPC') === '1'
     || /bot|crawler|spider|headless/i.test(request.headers.get('User-Agent') || '');
@@ -98,47 +109,57 @@ export default {
       }), { status: 200, headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' } });
     }
     if (url.pathname === '/api/analytics') {
-      if (request.method !== 'POST') return reply(405);
-      if (request.headers.get('Origin') !== url.origin) return reply(403);
-      if (request.headers.get('Sec-Fetch-Site') === 'cross-site') return reply(403);
-      if (excluded(request)) return reply(204);
-      if (!request.headers.get('Content-Type')?.startsWith('application/json')) return reply(415);
-      if (Number(request.headers.get('Content-Length')) > 1024) return reply(413);
+      const origin = request.headers.get('Origin') || '';
+      const crossAllowed = ALLOWED_ORIGINS.has(origin);
+      const corsOrigin = (origin === url.origin || crossAllowed) ? origin : '';
+      if (request.method === 'OPTIONS') return reply(corsOrigin ? 204 : 403, corsOrigin);
+      if (request.method !== 'POST') return reply(405, corsOrigin);
+      if (origin !== url.origin && !crossAllowed) return reply(403);
+      if (!crossAllowed && request.headers.get('Sec-Fetch-Site') === 'cross-site') return reply(403);
+      if (excluded(request)) return reply(204, corsOrigin);
+      const contentType = request.headers.get('Content-Type') || '';
+      if (!contentType.startsWith('application/json') && !contentType.startsWith('text/plain')) return reply(415, corsOrigin);
+      if (Number(request.headers.get('Content-Length')) > 1024) return reply(413, corsOrigin);
       let data;
       try {
         // Bounded read even when the sender supplies no Content-Length.
         const reader = request.body?.getReader();
-        if (!reader) return reply(400);
+        if (!reader) return reply(400, corsOrigin);
         let length = 0, chunks = [];
         while (true) {
           const part = await reader.read();
           if (part.done) break;
           length += part.value.byteLength;
-          if (length > 1024) { await reader.cancel(); return reply(413); }
+          if (length > 1024) { await reader.cancel(); return reply(413, corsOrigin); }
           chunks.push(part.value);
         }
         const bytes = new Uint8Array(length); let offset = 0;
         for (const part of chunks) { bytes.set(part, offset); offset += part.byteLength; }
         data = JSON.parse(new TextDecoder().decode(bytes));
-      } catch { return reply(400); }
-      if (!data || !['page_view', 'click', ...ENGAGEMENT].includes(data.event)) return reply(400);
+      } catch { return reply(400, corsOrigin); }
+      const allowedEvents = crossAllowed
+        ? ['page_view', 'click', 'download_request', ...ENGAGEMENT]
+        : ['page_view', 'click', ...ENGAGEMENT];
+      if (!data || !allowedEvents.includes(data.event)) return reply(400, corsOrigin);
       if (typeof data.source !== 'string' || data.source.length < 1 || data.source.length > 120
-        || !/^[A-Za-z0-9.\-_]+$/.test(data.source) || typeof data.test !== 'boolean') return reply(400);
-      if (data.event === 'click' && !TARGETS.has(data.target)) return reply(400);
+        || !/^[A-Za-z0-9.\-_]+$/.test(data.source) || typeof data.test !== 'boolean') return reply(400, corsOrigin);
+      if (data.event === 'click' && !TARGETS.has(data.target)) return reply(400, corsOrigin);
       if (ENGAGEMENT.has(data.event)) {
         const bucket = typeof data.bucket === 'string' ? data.bucket : '';
         const valid = data.event === 'visible_time' ? VISIBLE_BUCKETS : data.event === 'scroll_depth' ? SCROLL_BUCKETS : new Set(['complete']);
-        if (!valid.has(bucket)) return reply(400);
-        try { await recordEngagement(env, request, data.event, bucket, data.test); return reply(204); }
-        catch { return reply(503); }
+        if (!valid.has(bucket)) return reply(400, corsOrigin);
+        try { await recordEngagement(env, request, data.event, bucket, data.test); return reply(204, corsOrigin); }
+        catch { return reply(503, corsOrigin); }
       }
       try {
         // Unknown page values fall back to '' rather than rejecting the hit: an old cached
         // analytics.js must never lose a page view.
-        const target = data.event === 'click' ? data.target : PAGES.has(data.target) ? data.target : '';
+        const target = data.event === 'download_request' ? 'installer'
+          : data.event === 'click' ? data.target
+          : PAGES.has(data.target) ? data.target : '';
         await record(env, request, data.event, target, data.source, data.test);
-        return reply(204);
-      } catch { return reply(503); } // No request body or user data in logs.
+        return reply(204, corsOrigin);
+      } catch { return reply(503, corsOrigin); } // No request body or user data in logs.
     }
     const response = await env.ASSETS.fetch(request);
     if (request.method === 'GET' && /^\/download\/Agent-Island-[0-9.]+\.dmg$/.test(url.pathname)
