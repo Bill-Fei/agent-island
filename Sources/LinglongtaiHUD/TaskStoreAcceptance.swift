@@ -466,6 +466,18 @@ enum TaskStoreAcceptance {
               store.compactCountText == "2" && store.islandIconTasks.count == 2 && store.islandIconTasks.first?.id == second &&
               store.mediumStatusText == "2 项正在执行")
         store.clearAllTasks()
+
+        let agySession = "s_agy_same_timestamp"
+        let agyTurnA = UUID(), agyTurnB = UUID()
+        try emit(AgentEvent(type: "upsert", id: agyTurnA, agent: "Antigravity", status: .running,
+                            createdAt: date, sourceEvent: "AntigravityTurn", sessionID: agySession, turnID: "t_a"))
+        try emit(AgentEvent(type: "upsert", id: agyTurnB, agent: "Antigravity", status: .running,
+                            createdAt: date, sourceEvent: "AntigravityTurn", sessionID: agySession, turnID: "t_b"))
+        store.consumeEvents()
+        check("current count: same-timestamp polled turns for one session supersede older row instead of doubling",
+              store.currentActivityTasks.map(\.id) == [agyTurnB] && store.compactCountText == "1" &&
+              store.tasks.first(where: { $0.id == agyTurnA })?.sourceEvent == "SupersededTrajectory")
+        store.clearAllTasks()
     }
 
     private static func runSizingRefreshChecks(check: (String, Bool) -> Void, emit: (AgentEvent) throws -> Void) throws {

@@ -262,18 +262,79 @@ public enum AntigravityActivity {
         let lastModifiedAt: Date
     }
 
+    static func conversationDBURL(root: URL, conversationID: String) -> URL {
+        root.appendingPathComponent("conversations", isDirectory: true)
+            .appendingPathComponent(conversationID + ".db")
+    }
+
+    private static func isClosedWithoutWAL(_ dbURL: URL) -> Bool {
+        !FileManager.default.fileExists(atPath: dbURL.path + "-wal")
+            && !FileManager.default.fileExists(atPath: dbURL.path + "-shm")
+    }
+
+    private static func sqliteReadOnlyURI(for dbURL: URL) -> String {
+        let escaped = dbURL.path
+            .replacingOccurrences(of: "%", with: "%25")
+            .replacingOccurrences(of: "?", with: "%3F")
+            .replacingOccurrences(of: "#", with: "%23")
+        return "file:\(escaped)?mode=ro&immutable=1"
+    }
+
+    private static func openReadOnlyDatabase(
+        at dbURL: URL,
+        probeSQL: String
+    ) -> (connection: OpaquePointer, statement: OpaquePointer)? {
+        func openAndPrepare(target: String, flags: Int32) -> (OpaquePointer, OpaquePointer, Int32)? {
+            var connection: OpaquePointer?
+            let openStatus = sqlite3_open_v2(target, &connection, flags, nil)
+            guard openStatus == SQLITE_OK, let conn = connection else {
+                if let connection { sqlite3_close(connection) }
+                return nil
+            }
+            sqlite3_busy_timeout(conn, 250)
+            var statement: OpaquePointer?
+            let prepStatus = sqlite3_prepare_v2(conn, probeSQL, -1, &statement, nil)
+            if prepStatus == SQLITE_OK, let stmt = statement {
+                return (conn, stmt, SQLITE_OK)
+            }
+            if let statement { sqlite3_finalize(statement) }
+            sqlite3_close(conn)
+            return nil
+        }
+
+        var connection: OpaquePointer?
+        let baseFlags = SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX
+        guard sqlite3_open_v2(dbURL.path, &connection, baseFlags, nil) == SQLITE_OK,
+              let conn = connection else {
+            if let connection { sqlite3_close(connection) }
+            return nil
+        }
+        sqlite3_busy_timeout(conn, 250)
+        var statement: OpaquePointer?
+        let prepStatus = sqlite3_prepare_v2(conn, probeSQL, -1, &statement, nil)
+        if prepStatus == SQLITE_OK, let stmt = statement {
+            return (conn, stmt)
+        }
+        if let statement { sqlite3_finalize(statement) }
+        sqlite3_close(conn)
+
+        // Closed WAL databases with no -shm/-wal fail SQLITE_OPEN_READONLY with SQLITE_CANTOPEN/SQLITE_READONLY.
+        // Only fall back to immutable=1 when both -wal and -shm are absent so live WAL frames are never skipped.
+        guard (prepStatus == SQLITE_CANTOPEN || prepStatus == SQLITE_READONLY),
+              isClosedWithoutWAL(dbURL),
+              let fallback = openAndPrepare(
+                  target: sqliteReadOnlyURI(for: dbURL),
+                  flags: baseFlags | SQLITE_OPEN_URI
+              ) else {
+            return nil
+        }
+        return (fallback.0, fallback.1)
+    }
+
     static func recentSummaries(in root: URL, limit: Int = 6) -> [SummaryRow] {
         guard (try? root.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink != true else { return [] }
         let dbURL = root.appendingPathComponent("conversation_summaries.db")
         guard isSafeRegularFile(dbURL) else { return [] }
-        var connection: OpaquePointer?
-        guard sqlite3_open_v2(dbURL.path, &connection, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK else {
-            if let connection { sqlite3_close(connection) }
-            return []
-        }
-        defer { sqlite3_close(connection) }
-        sqlite3_busy_timeout(connection, 100)
-        var query: OpaquePointer?
         let sql = """
         SELECT conversation_id, status, step_count, killed, last_user_input_time, last_modified_time
         FROM conversation_summaries
@@ -281,8 +342,13 @@ public enum AntigravityActivity {
         ORDER BY last_modified_time DESC
         LIMIT ?
         """
-        guard sqlite3_prepare_v2(connection, sql, -1, &query, nil) == SQLITE_OK else { return [] }
-        defer { sqlite3_finalize(query) }
+        guard let opened = openReadOnlyDatabase(at: dbURL, probeSQL: sql) else { return [] }
+        let connection = opened.connection
+        let query = opened.statement
+        defer {
+            sqlite3_finalize(query)
+            sqlite3_close(connection)
+        }
         sqlite3_bind_int(query, 1, Int32(limit))
         var rows: [SummaryRow] = []
         while sqlite3_step(query) == SQLITE_ROW {
@@ -308,27 +374,31 @@ public enum AntigravityActivity {
         return rows
     }
 
-    static func readCurrentTurnSteps(root: URL, conversationID: String) -> (userStepIdx: Int, steps: [StepRecord])? {
-        let dbURL = root.appendingPathComponent("conversations", isDirectory: true)
-            .appendingPathComponent(conversationID + ".db")
-        guard isSafeRegularFile(dbURL) else { return nil }
-        var connection: OpaquePointer?
-        guard sqlite3_open_v2(dbURL.path, &connection, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK else {
-            if let connection { sqlite3_close(connection) }
-            return nil
-        }
-        defer { sqlite3_close(connection) }
-        sqlite3_busy_timeout(connection, 100)
+    enum StepsReadResult: Sendable {
+        case loaded(userStepIdx: Int, steps: [StepRecord])
+        case missing
+        case unreadable
+    }
 
-        var userQuery: OpaquePointer?
-        guard sqlite3_prepare_v2(
-            connection,
-            "SELECT MAX(idx) FROM steps WHERE step_type IN (3, 14)",
-            -1, &userQuery, nil
-        ) == SQLITE_OK else { return nil }
-        defer { sqlite3_finalize(userQuery) }
+    static func readCurrentTurnSteps(root: URL, conversationID: String) -> StepsReadResult {
+        let dbURL = conversationDBURL(root: root, conversationID: conversationID)
+        guard FileManager.default.fileExists(atPath: dbURL.path) else { return .missing }
+        guard isSafeRegularFile(dbURL) else { return .unreadable }
+        guard let opened = openReadOnlyDatabase(
+            at: dbURL,
+            probeSQL: "SELECT MAX(idx) FROM steps WHERE step_type IN (3, 14)"
+        ) else {
+            return .unreadable
+        }
+        let connection = opened.connection
+        let userQuery = opened.statement
+        defer {
+            sqlite3_finalize(userQuery)
+            sqlite3_close(connection)
+        }
+
         guard sqlite3_step(userQuery) == SQLITE_ROW,
-              sqlite3_column_type(userQuery, 0) != SQLITE_NULL else { return nil }
+              sqlite3_column_type(userQuery, 0) != SQLITE_NULL else { return .unreadable }
         let userStepIdx = Int(sqlite3_column_int(userQuery, 0))
 
         var stepQuery: OpaquePointer?
@@ -336,7 +406,7 @@ public enum AntigravityActivity {
             connection,
             "SELECT idx, step_type, status FROM steps WHERE idx > ? ORDER BY idx ASC LIMIT 2048",
             -1, &stepQuery, nil
-        ) == SQLITE_OK else { return nil }
+        ) == SQLITE_OK else { return .unreadable }
         defer { sqlite3_finalize(stepQuery) }
         sqlite3_bind_int(stepQuery, 1, Int32(userStepIdx))
         var steps: [StepRecord] = []
@@ -347,7 +417,7 @@ public enum AntigravityActivity {
                 status: Int(sqlite3_column_int(stepQuery, 2))
             ))
         }
-        return (userStepIdx, steps)
+        return .loaded(userStepIdx: userStepIdx, steps: steps)
     }
 
     /// Reads only `step_index`, `type`, `model` and `tool_calls[].name` from
@@ -396,38 +466,55 @@ public enum AntigravityActivity {
         return (tools, latestModel)
     }
 
-    static func observation(from summary: SummaryRow) -> Observation? {
-        if let turnSteps = readCurrentTurnSteps(root: summary.root, conversationID: summary.conversationID) {
+    static func observation(from summary: SummaryRow, fallbackRoots: [URL] = []) -> Observation? {
+        let contentRoot: URL
+        if isSafeRegularFile(conversationDBURL(root: summary.root, conversationID: summary.conversationID)) {
+            contentRoot = summary.root
+        } else if let found = fallbackRoots.first(where: {
+            isSafeRegularFile(conversationDBURL(root: $0, conversationID: summary.conversationID))
+        }) {
+            contentRoot = found
+        } else {
+            contentRoot = summary.root
+        }
+
+        switch readCurrentTurnSteps(root: contentRoot, conversationID: summary.conversationID) {
+        case .loaded(let userStepIdx, let steps):
             let meta = readTranscriptMetadata(
-                root: summary.root,
+                root: contentRoot,
                 conversationID: summary.conversationID,
-                after: turnSteps.userStepIdx
+                after: userStepIdx
             )
             return Observation(
                 conversationID: summary.conversationID,
-                turnKey: "step:\(turnSteps.userStepIdx)",
+                turnKey: "step:\(userStepIdx)",
                 runStatus: summary.runStatus,
                 killed: summary.killed,
                 lastModifiedAt: summary.lastModifiedAt,
                 userInputAt: summary.userInputAt,
-                userStepIdx: turnSteps.userStepIdx,
-                steps: turnSteps.steps,
+                userStepIdx: userStepIdx,
+                steps: steps,
                 toolNamesByStep: meta.tools,
                 modelName: meta.model
             )
+        case .unreadable:
+            return nil
+        case .missing:
+            // Only adopt an initial running turn before `conversations/<id>.db` appears on disk.
+            guard summary.runStatus == "CASCADE_RUN_STATUS_RUNNING",
+                  summary.stepCount <= 1,
+                  let userAt = summary.userInputAt else { return nil }
+            return Observation(
+                conversationID: summary.conversationID,
+                turnKey: "step:0",
+                runStatus: summary.runStatus,
+                killed: summary.killed,
+                lastModifiedAt: summary.lastModifiedAt,
+                userInputAt: userAt,
+                userStepIdx: 0,
+                steps: []
+            )
         }
-        // Fallback if `conversations/<id>.db` has not flushed the initial step yet.
-        guard let userAt = summary.userInputAt else { return nil }
-        return Observation(
-            conversationID: summary.conversationID,
-            turnKey: summary.stepCount <= 1 ? "step:0" : "input:\(Int(userAt.timeIntervalSince1970))",
-            runStatus: summary.runStatus,
-            killed: summary.killed,
-            lastModifiedAt: summary.lastModifiedAt,
-            userInputAt: userAt,
-            userStepIdx: 0,
-            steps: []
-        )
     }
 
     // MARK: - Tool Step & Lifecycle Mapping
@@ -491,7 +578,7 @@ public enum AntigravityActivity {
         }
         if observation.runStatus == "CASCADE_RUN_STATUS_IDLE" {
             guard let last = observation.steps.last else {
-                return quiet < 15 ? .running(detail: "已收到你的请求，正在处理") : .unknown(quiet: quiet)
+                return .unknown(quiet: quiet)
             }
             if last.status == 6 || last.status == 12 { return .cancelled }
             if last.stepType == 17 || last.status == 7 { return .failed }
@@ -562,8 +649,21 @@ public struct AntigravityTracker: Sendable {
         var candidatesByID: [String: AntigravityActivity.SummaryRow] = [:]
         for root in roots {
             for row in AntigravityActivity.recentSummaries(in: root) {
-                if let existing = candidatesByID[row.conversationID], existing.lastModifiedAt >= row.lastModifiedAt {
-                    continue
+                if let existing = candidatesByID[row.conversationID] {
+                    if existing.lastModifiedAt > row.lastModifiedAt {
+                        continue
+                    }
+                    if existing.lastModifiedAt == row.lastModifiedAt {
+                        let existingHasDB = FileManager.default.fileExists(
+                            atPath: AntigravityActivity.conversationDBURL(root: existing.root, conversationID: existing.conversationID).path
+                        )
+                        let candidateHasDB = FileManager.default.fileExists(
+                            atPath: AntigravityActivity.conversationDBURL(root: row.root, conversationID: row.conversationID).path
+                        )
+                        if existingHasDB || !candidateHasDB {
+                            continue
+                        }
+                    }
                 }
                 candidatesByID[row.conversationID] = row
             }
@@ -576,9 +676,9 @@ public struct AntigravityTracker: Sendable {
         var changed: [AgentEvent] = []
         var alive: Set<String> = []
         for summary in tracked {
-            guard let observation = AntigravityActivity.observation(from: summary) else { continue }
-            let key = observation.conversationID
+            let key = summary.conversationID
             alive.insert(key)
+            guard let observation = AntigravityActivity.observation(from: summary, fallbackRoots: roots) else { continue }
             let phase = AntigravityActivity.phase(of: observation, now: now)
             let quiet = max(0, now.timeIntervalSince(observation.lastActivityAt))
             let bucket: Int

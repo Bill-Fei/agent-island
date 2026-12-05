@@ -421,9 +421,16 @@ final class TaskStore: ObservableObject {
                 ongoingTaskIDs.insert(tasks[index].id)
             }
         }
-        let latestDoubao = Dictionary(grouping: tasks.filter {
-            $0.source.isLive && $0.profile.kind.isPolledLocally && $0.sessionID != nil
-        }, by: { $0.sessionID! }).compactMapValues { $0.max { $0.updatedAt < $1.updatedAt }?.id }
+        let latestDoubao = Dictionary(grouping: tasks.enumerated().filter {
+            $0.element.source.isLive && $0.element.profile.kind.isPolledLocally &&
+            $0.element.sessionID != nil && $0.element.sourceEvent != "SupersededTrajectory"
+        }, by: { $0.element.sessionID! }).compactMapValues { group in
+            group.max {
+                $0.element.updatedAt == $1.element.updatedAt
+                    ? $0.offset < $1.offset
+                    : $0.element.updatedAt < $1.element.updatedAt
+            }?.element.id
+        }
         for index in tasks.indices where tasks[index].profile.kind.isPolledLocally {
             guard let session = tasks[index].sessionID, latestDoubao[session] != tasks[index].id,
                   [.queued, .running, .waiting].contains(tasks[index].status) else { continue }
@@ -1622,7 +1629,7 @@ final class TaskStore: ObservableObject {
             if let current = tasks.first(where: { $0.id == id }) {
                 if [.completed, .failed, .cancelled].contains(current.status) {
                     ongoingTaskIDs.remove(id)
-                } else if isFresh(current) || observedOngoing {
+                } else if isFresh(current) || (observedOngoing && !Self.unknownResultEvents.contains(current.sourceEvent ?? "")) {
                     ongoingTaskIDs.insert(id)
                 }
                 // Doubao's trajectory represents one current turn per session.
@@ -1631,7 +1638,7 @@ final class TaskStore: ObservableObject {
                 if current.profile.kind.isPolledLocally, let session = current.sessionID {
                     for index in tasks.indices where tasks[index].id != id &&
                         tasks[index].profile.kind == current.profile.kind && tasks[index].sessionID == session &&
-                        tasks[index].updatedAt < current.updatedAt &&
+                        tasks[index].updatedAt <= current.updatedAt &&
                         [.queued, .running, .waiting].contains(tasks[index].status) {
                         ongoingTaskIDs.remove(tasks[index].id)
                         tasks[index].sourceEvent = "SupersededTrajectory"

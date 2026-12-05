@@ -156,4 +156,113 @@ func runAntigravityRevisionChecks(check: (String, Bool) -> Void) {
     check("agy: title resolver reads top-level display title and skips subagent",
           titles[expectedSession] == "真实 Antigravity 标题" && titles[childSession] == nil)
     check("agy: ApprovalRelay does not intercept Antigravity", !ApprovalRelay.supports(.antigravity))
+
+    if case .unknown = AntigravityActivity.phase(of: makeObs(runStatus: "CASCADE_RUN_STATUS_IDLE", age: 2, steps: []), now: now) {
+        check("agy: idle empty steps report unknown rather than running", true)
+    } else {
+        check("agy: idle empty steps report unknown rather than running", false)
+    }
+
+    // Closed WAL database (without -shm/-wal) and multi-root summary mirror must still read cleanly.
+    let multiParent = FileManager.default.temporaryDirectory
+        .appendingPathComponent("linglongtai-agy-wal-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: multiParent) }
+    let rootApp = multiParent.appendingPathComponent("antigravity", isDirectory: true)
+    let rootCLI = multiParent.appendingPathComponent("antigravity-cli", isDirectory: true)
+    let cliConvDir = rootCLI.appendingPathComponent("conversations", isDirectory: true)
+    try? FileManager.default.createDirectory(at: rootApp, withIntermediateDirectories: true)
+    try? FileManager.default.createDirectory(at: cliConvDir, withIntermediateDirectories: true)
+
+    let walConvID = "4c93a94f-1c70-4759-a264-0695d842d20e"
+    for targetRoot in [rootApp, rootCLI] {
+        var mirrorDB: OpaquePointer?
+        let openRC = sqlite3_open(targetRoot.appendingPathComponent("conversation_summaries.db").path, &mirrorDB)
+        let mirrorSQL = """
+        CREATE TABLE conversation_summaries (
+            conversation_id text PRIMARY KEY,
+            title text NOT NULL DEFAULT '',
+            preview text NOT NULL DEFAULT '',
+            step_count integer NOT NULL DEFAULT 0,
+            last_modified_time datetime NOT NULL,
+            workspace_uris text NOT NULL,
+            status text NOT NULL DEFAULT '',
+            parent_conversation_id text NOT NULL DEFAULT '',
+            nesting_depth integer NOT NULL DEFAULT 0,
+            killed numeric NOT NULL DEFAULT 0,
+            last_user_input_time datetime NOT NULL
+        );
+        INSERT INTO conversation_summaries VALUES ('\(walConvID)', 'CLI 任务', '', 2, '\(modStr)', '', 'CASCADE_RUN_STATUS_IDLE', '', 0, 0, '\(userStr)');
+        """
+        if openRC == SQLITE_OK, let mirrorDB {
+            _ = sqlite3_exec(mirrorDB, mirrorSQL, nil, nil, nil)
+            sqlite3_close(mirrorDB)
+        }
+    }
+
+    let walDBURL = cliConvDir.appendingPathComponent("\(walConvID).db")
+    var walStepDB: OpaquePointer?
+    check("agy: closed WAL conversation sqlite opens", sqlite3_open(walDBURL.path, &walStepDB) == SQLITE_OK)
+    let walSQL = """
+    PRAGMA journal_mode=WAL;
+    CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0, status integer NOT NULL DEFAULT 0);
+    INSERT INTO steps VALUES (0, 14, 3);
+    INSERT INTO steps VALUES (1, 15, 3);
+    PRAGMA wal_checkpoint(TRUNCATE);
+    """
+    if let walStepDB {
+        check("agy: closed WAL steps seeded", sqlite3_exec(walStepDB, walSQL, nil, nil, nil) == SQLITE_OK)
+        sqlite3_close(walStepDB)
+    }
+    try? FileManager.default.removeItem(atPath: walDBURL.path + "-shm")
+    try? FileManager.default.removeItem(atPath: walDBURL.path + "-wal")
+    check("agy: closed WAL leaves no -shm or -wal sidecar",
+          !FileManager.default.fileExists(atPath: walDBURL.path + "-shm") &&
+          !FileManager.default.fileExists(atPath: walDBURL.path + "-wal"))
+
+    var walTracker = AntigravityTracker()
+    let walEvents = walTracker.poll(root: rootCLI, now: now)
+    check("agy: closed WAL conversation reads steps and emits completion",
+          walEvents.count == 1 && walEvents.first?.status == .completed &&
+          walEvents.first?.sourceEvent == "AntigravityStop")
+
+    var multiTracker = AntigravityTracker()
+    let multiEvents = multiTracker.poll(roots: [rootApp, rootCLI], now: now)
+    let expectedTurnID = "t_" + IdentityDigest.digest(
+        namespace: "antigravity-turn-v1",
+        components: [ConversationTitles.sessionKey(provider: .antigravity, rawID: walConvID), "step:0"]
+    )
+    check("agy: multi-root mirror prefers root with steps DB and uses step turn identity",
+          multiEvents.count == 1 && multiEvents.first?.status == .completed &&
+          multiEvents.first?.sourceEvent == "AntigravityStop" &&
+          multiEvents.first?.turnID == expectedTurnID)
+
+    let unreadableRoot = multiParent.appendingPathComponent("unreadable", isDirectory: true)
+    let unreadableConvDir = unreadableRoot.appendingPathComponent("conversations", isDirectory: true)
+    try? FileManager.default.createDirectory(at: unreadableConvDir, withIntermediateDirectories: true)
+    var unreadableSumDB: OpaquePointer?
+    if sqlite3_open(unreadableRoot.appendingPathComponent("conversation_summaries.db").path, &unreadableSumDB) == SQLITE_OK,
+       let unreadableSumDB {
+        let sql = """
+        CREATE TABLE conversation_summaries (
+            conversation_id text PRIMARY KEY,
+            title text NOT NULL DEFAULT '',
+            preview text NOT NULL DEFAULT '',
+            step_count integer NOT NULL DEFAULT 0,
+            last_modified_time datetime NOT NULL,
+            workspace_uris text NOT NULL,
+            status text NOT NULL DEFAULT '',
+            parent_conversation_id text NOT NULL DEFAULT '',
+            nesting_depth integer NOT NULL DEFAULT 0,
+            killed numeric NOT NULL DEFAULT 0,
+            last_user_input_time datetime NOT NULL
+        );
+        INSERT INTO conversation_summaries VALUES ('\(walConvID)', '损坏库', '', 5, '\(modStr)', '', 'CASCADE_RUN_STATUS_IDLE', '', 0, 0, '\(userStr)');
+        """
+        _ = sqlite3_exec(unreadableSumDB, sql, nil, nil, nil)
+        sqlite3_close(unreadableSumDB)
+    }
+    try? Data().write(to: unreadableConvDir.appendingPathComponent("\(walConvID).db"))
+    var unreadableTracker = AntigravityTracker()
+    check("agy: unreadable existing DB skips tick instead of fabricating duplicate turn",
+          unreadableTracker.poll(root: unreadableRoot, now: now).isEmpty)
 }
