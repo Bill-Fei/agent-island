@@ -101,17 +101,28 @@ struct CompactActivityGlyph: View {
 
     var body: some View {
         let width = min(9, height * 0.48)
+        let glyphHeight = min(12, height * 0.56)
         return TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !clock.running)) { context in
             let elapsed = clock.running ? context.date.timeIntervalSince(clock.startedAt) : clock.frozenElapsed
-            let glyphHeight = min(12, height * 0.56)
-            HStack(alignment: .center, spacing: width / 6) {
-                ForEach(0..<3, id: \.self) { index in
-                    Capsule(style: .continuous)
-                        .frame(width: width * 2 / 9,
-                               height: glyphHeight * CGFloat(AgentActivityMotion.barScale(
-                                   elapsed: elapsed,
-                                   index: index
-                               )))
+            // Pure Canvas drawing avoids mutating SwiftUI `.frame(height:)` 30x/s,
+            // preventing full NSWindow layout passes during active animations.
+            Canvas { ctx, size in
+                let barWidth = width * 2 / 9
+                let spacing = width / 6
+                let totalWidth = barWidth * 3 + spacing * 2
+                let startX = (size.width - totalWidth) / 2
+                for index in 0..<3 {
+                    let barHeight = max(barWidth, glyphHeight * CGFloat(AgentActivityMotion.barScale(
+                        elapsed: elapsed,
+                        index: index
+                    )))
+                    let rect = CGRect(
+                        x: startX + CGFloat(index) * (barWidth + spacing),
+                        y: (size.height - barHeight) / 2,
+                        width: barWidth,
+                        height: barHeight
+                    )
+                    ctx.fill(Path(roundedRect: rect, cornerRadius: barWidth / 2), with: .foreground)
                 }
             }
             .frame(width: width, height: glyphHeight)
