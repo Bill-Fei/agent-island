@@ -596,12 +596,20 @@ struct UsageDashboardView: View {
     }
 
     private var chartsRow: some View {
+        // `Color.clear` stretches to `trendCard`'s exact natural height on the first
+        // layout pass, and `.overlay` constrains `shareCard` (with its ScrollView) to
+        // that exact height with zero PreferenceKey lag or feedback loops.
         HStack(alignment: .top, spacing: 16) {
             trendCard
                 .frame(maxWidth: .infinity)
-            shareCard
+            Color.clear
                 .frame(width: 348)
+                .overlay {
+                    shareCard
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                }
         }
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     private var trendCard: some View {
@@ -1037,8 +1045,9 @@ struct UsageDashboardView: View {
                     .font(.system(size: 11))
                     .foregroundStyle(.white.opacity(0.45))
                     .padding(.vertical, 24)
+                Spacer(minLength: 0)
             } else {
-                // Flat hairline-separated rows (shows 6 full items cleanly without boxy card clutter)
+                // Flat hairline-separated rows filling the exact matched height of the left card
                 ScrollView(.vertical, showsIndicators: false) {
                     VStack(spacing: 0) {
                         ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
@@ -1135,9 +1144,10 @@ struct UsageDashboardView: View {
                         }
                     }
                     .frame(width: 312, alignment: .leading)
-                    .padding(.bottom, 10)
+                    .padding(.bottom, 12)
                 }
-                .frame(width: 312, height: 232)
+                .frame(width: 312)
+                .frame(maxHeight: .infinity)
                 .mask(
                     VStack(spacing: 0) {
                         Color.black
