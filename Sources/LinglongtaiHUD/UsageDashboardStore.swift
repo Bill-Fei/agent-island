@@ -93,6 +93,24 @@ final class UsageDashboardStore: ObservableObject {
         todayRecord?.tokens.counts ?? .zero
     }
 
+    struct AttributionTokenShare: Identifiable, Equatable {
+        let attribution: UsageAttribution
+        let total: Int64
+        var id: UsageAttribution { attribution }
+    }
+
+    var todayAttributionTokens: [AttributionTokenShare] {
+        guard let record = todayRecord else { return [] }
+        var map: [UsageAttribution: Int64] = [:]
+        for model in record.tokens.byModel {
+            let attr = UsageAttribution(rawValue: model.attribution) ?? .custom
+            map[attr, default: 0] += model.total
+        }
+        return map.compactMap { key, val in
+            val > 0 ? AttributionTokenShare(attribution: key, total: val) : nil
+        }.sorted { $0.total == $1.total ? $0.attribution.displayName < $1.attribution.displayName : $0.total > $1.total }
+    }
+
     var todayWorkSeconds: Int {
         todayRecord?.workDuration.totalSeconds ?? 0
     }

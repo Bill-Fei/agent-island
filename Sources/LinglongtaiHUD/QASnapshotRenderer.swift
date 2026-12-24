@@ -2,16 +2,15 @@ import AppKit
 import LinglongtaiShared
 import SwiftUI
 
-/// Renders real macOS SwiftUI views (including Swift Charts and dark Aqua
-/// surfaces) to high-DPI PNG snapshots in an isolated directory for visual QA,
-/// then exits cleanly without affecting any running production instance.
+/// Renders real macOS SwiftUI views (including Swift Charts, full Hover Expanded
+/// Island, and dark Aqua surfaces) to high-DPI PNG snapshots in an isolated
+/// directory for visual QA, then exits cleanly without affecting production.
 @MainActor
 enum QASnapshotRenderer {
     static func captureAll(to directory: URL) {
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let store = UsageDashboardStore.shared
 
-        // Wait briefly for Phase 1 real-machine scan (<= 7d) to finish before snapshotting.
         let deadline = Date().addingTimeInterval(15)
         Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { timer in
             Task { @MainActor in
@@ -25,31 +24,76 @@ enum QASnapshotRenderer {
     }
 
     private static func renderSnapshots(store: UsageDashboardStore, to directory: URL) {
-        // 1. Default 7-day Usage Dashboard by Model (900 x 700)
+        // 1. Default 7-day Usage Dashboard by Model with explicit color-dot legend (900 x 720)
         render(
             UsageDashboardView(store: store, initialRange: .week, initialDimension: .model, initialMetric: .tokens),
-            size: CGSize(width: 900, height: 700),
+            size: CGSize(width: 900, height: 720),
             to: directory.appendingPathComponent("01-dashboard-7d-model.png")
         )
-        // 2. Today 24h hourly breakdown view (900 x 700)
+        // 2. Today 24h hourly stacked breakdown view with real per-model colors (900 x 720)
         render(
             UsageDashboardView(store: store, initialRange: .today, initialDimension: .model, initialMetric: .tokens),
-            size: CGSize(width: 900, height: 700),
+            size: CGSize(width: 900, height: 720),
             to: directory.appendingPathComponent("02-dashboard-today-hourly.png")
         )
-        // 3. By Agent + AI Work Duration trend (900 x 700)
+        // 3. By Agent + AI Work Duration trend (900 x 720)
         render(
             UsageDashboardView(store: store, initialRange: .week, initialDimension: .agent, initialMetric: .duration),
-            size: CGSize(width: 900, height: 700),
+            size: CGSize(width: 900, height: 720),
             to: directory.appendingPathComponent("03-dashboard-agent-duration.png")
         )
-        // 4. Minimum narrow window check (740 x 560)
+        // 4. Minimum narrow window check (740 x 580)
         render(
             UsageDashboardView(store: store, initialRange: .week, initialDimension: .model, initialMetric: .tokens),
-            size: CGSize(width: 740, height: 560),
+            size: CGSize(width: 740, height: 580),
             to: directory.appendingPathComponent("04-dashboard-narrow.png")
         )
-        // 5. GitHub Private Repo Sync settings sheet (enabled preview, 560 x 560)
+        // 5. FULL Hover Expanded Island Panel (696 x 400 inside notch shell) showing Token mode ON the island!
+        let sampleTaskStore = TaskStore.shared
+        if sampleTaskStore.tasks.isEmpty {
+            let now = Date()
+            let t1 = AgentTask(
+                agent: AgentKind.antigravity.displayName,
+                title: "优化灵动岛 Token 用量可视化",
+                status: .running,
+                detail: "正在编辑文件",
+                model: "gemini-4-neon-xhigh",
+                updatedAt: now,
+                colorHex: AgentKind.antigravity.colorHex,
+                source: .liveEvent,
+                sourceEvent: "AntigravityTurn"
+            )
+            let t2 = AgentTask(
+                agent: AgentKind.claude.displayName,
+                title: "梳理接口去重与每日账本",
+                status: .completed,
+                detail: "本轮响应已结束",
+                model: "claude-opus-5-6",
+                updatedAt: now.addingTimeInterval(-180),
+                colorHex: AgentKind.claude.colorHex,
+                source: .liveEvent,
+                sourceEvent: "Stop"
+            )
+            sampleTaskStore.tasks = [t1, t2]
+            sampleTaskStore.selectedTaskID = t1.id
+        }
+        render(
+            ZStack(alignment: .top) {
+                Color(red: 0.14, green: 0.16, blue: 0.21)
+                HUDExpandedContent(store: sampleTaskStore, initialUsageBarMode: .tokens)
+                    .frame(width: IslandLayout.heavyContentSize.width, height: IslandLayout.heavyContentSize.height)
+                    .padding(.top, 16)
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 14)
+                    .background(Color.black, in: NotchSurfaceShape(shoulder: 20, bottomRadius: 26))
+                    .frame(width: 736, height: 430)
+            }
+            .frame(width: 760, height: 454)
+            .preferredColorScheme(.dark),
+            size: CGSize(width: 760, height: 454),
+            to: directory.appendingPathComponent("06-hover-island-full.png")
+        )
+        // 6. GitHub Private Repo Sync settings sheet (enabled preview, 560 x 560)
         let originalEnabled = store.syncConfig.enabled
         store.syncConfig.enabled = true
         if store.syncConfig.repository.isEmpty {
@@ -69,23 +113,6 @@ enum QASnapshotRenderer {
             to: directory.appendingPathComponent("05-github-sync-settings.png")
         )
         store.syncConfig.enabled = originalEnabled
-        // 6. Upgraded TodayUsageBar inside the 696pt Hover Expanded Panel width
-        let sampleUsage = [
-            AgentUsageCount(kind: .claude, count: 16),
-            AgentUsageCount(kind: .codex, count: 11),
-            AgentUsageCount(kind: .antigravity, count: 8),
-            AgentUsageCount(kind: .doubao, count: 3)
-        ]
-        render(
-            VStack(spacing: 0) {
-                TodayUsageBar(usage: sampleUsage, showsDuration: true, onOpenDashboard: {})
-            }
-            .frame(width: IslandLayout.heavyContentSize.width)
-            .background(Color.black)
-            .preferredColorScheme(.dark),
-            size: CGSize(width: IslandLayout.heavyContentSize.width, height: 66),
-            to: directory.appendingPathComponent("06-hover-usage-bar.png")
-        )
         // 7. Sanitized JSON Preview sheet (560 x 460)
         render(
             SanitizedJSONPreviewSheet(jsonText: store.previewSanitizedJSON()),

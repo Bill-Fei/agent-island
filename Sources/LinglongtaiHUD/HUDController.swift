@@ -318,7 +318,7 @@ enum IslandAppActions {
 
     static func showUsageDashboard() {
         if usageWindow == nil {
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 700),
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 720),
                                   styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
             window.title = L("Agent 灵动岛 · AI 用量复盘")
             window.titlebarAppearsTransparent = true

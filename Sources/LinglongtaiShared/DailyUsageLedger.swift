@@ -128,14 +128,25 @@ public struct DailyHourlyUsage: Codable, Equatable, Identifiable, Sendable {
     public var tokens: Int64
     public var workSeconds: Int
     public var requests: Int
+    public var byModel: [String: Int64]?
+    public var byAgent: [String: Int64]?
 
     public var id: Int { hour }
 
-    public init(hour: Int, tokens: Int64 = 0, workSeconds: Int = 0, requests: Int = 0) {
+    public init(
+        hour: Int,
+        tokens: Int64 = 0,
+        workSeconds: Int = 0,
+        requests: Int = 0,
+        byModel: [String: Int64]? = nil,
+        byAgent: [String: Int64]? = nil
+    ) {
         self.hour = min(23, max(0, hour))
         self.tokens = max(0, tokens)
         self.workSeconds = max(0, workSeconds)
         self.requests = max(0, requests)
+        self.byModel = (byModel?.isEmpty == false) ? byModel : nil
+        self.byAgent = (byAgent?.isEmpty == false) ? byAgent : nil
     }
 }
 
@@ -503,6 +514,8 @@ public enum DailyUsageAggregator {
             var modelMap: [String: ModelBucket] = [:]
             var hourlyTokens = [Int: Int64]()
             var hourlyRequests = [Int: Int]()
+            var hourlyByModel = [Int: [String: Int64]]()
+            var hourlyByAgent = [Int: [String: Int64]]()
             var attributionsWithTokens: Set<String> = []
 
             for rec in dayRecords {
@@ -525,6 +538,8 @@ public enum DailyUsageAggregator {
                 let hour = calendar.component(.hour, from: rec.timestamp)
                 hourlyTokens[hour, default: 0] += rec.tokens.total
                 hourlyRequests[hour, default: 0] += 1
+                hourlyByModel[hour, default: [:]][desc.canonicalID, default: 0] += rec.tokens.total
+                hourlyByAgent[hour, default: [:]][rec.attribution.rawValue, default: 0] += rec.tokens.total
             }
 
             // Hourly work seconds clipped per hour slot
@@ -567,7 +582,14 @@ public enum DailyUsageAggregator {
                 let s = hourlyWorkSeconds[hour] ?? 0
                 let r = hourlyRequests[hour] ?? 0
                 guard t > 0 || s > 0 || r > 0 else { return nil }
-                return DailyHourlyUsage(hour: hour, tokens: t, workSeconds: s, requests: r)
+                return DailyHourlyUsage(
+                    hour: hour,
+                    tokens: t,
+                    workSeconds: s,
+                    requests: r,
+                    byModel: hourlyByModel[hour],
+                    byAgent: hourlyByAgent[hour]
+                )
             }
 
             let activeAgents = Set(turnMap.keys).union(byAgentSeconds.keys)

@@ -6,6 +6,13 @@ private final class UsageDashboardUIState: ObservableObject {
     @Published var range: UsageDashboardView.TimeRange = .week
     @Published var dimension: UsageDashboardView.BreakdownDimension = .model
     @Published var metric: UsageDashboardView.ChartMetric = .tokens
+    @Published var selectedEntityKey: String?
+    @Published var expandedDateKey: String?
+    @Published var showingSyncSheet = false
+    @Published var showingJSONSheet = false
+    @Published var previewJSONDate: String?
+    @Published var hoveredDayKey: String?
+    @Published var hoveredHour: Int?
 
     init(
         range: UsageDashboardView.TimeRange = .week,
@@ -16,13 +23,51 @@ private final class UsageDashboardUIState: ObservableObject {
         self.dimension = dimension
         self.metric = metric
     }
-    @Published var selectedEntityKey: String?
-    @Published var expandedDateKey: String?
-    @Published var showingSyncSheet = false
-    @Published var showingJSONSheet = false
-    @Published var previewJSONDate: String?
-    @Published var hoveredDayKey: String?
-    @Published var hoveredHour: Int?
+}
+
+/// Compact wrapping flow layout for chart color-dot legends (macOS 13+ native).
+private struct LegendFlowLayout: Layout {
+    var horizontalSpacing: CGFloat = 10
+    var verticalSpacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var usedWidth: CGFloat = 0
+
+        for view in subviews {
+            let size = view.sizeThatFits(.unspecified)
+            if x > 0 && x + size.width > maxWidth {
+                x = 0
+                y += rowHeight + verticalSpacing
+                rowHeight = 0
+            }
+            usedWidth = max(usedWidth, x + size.width)
+            rowHeight = max(rowHeight, size.height)
+            x += size.width + horizontalSpacing
+        }
+        return CGSize(width: min(maxWidth, usedWidth), height: y + rowHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX
+        var y = bounds.minY
+        var rowHeight: CGFloat = 0
+
+        for view in subviews {
+            let size = view.sizeThatFits(.unspecified)
+            if x > bounds.minX && x + size.width > bounds.maxX {
+                x = bounds.minX
+                y += rowHeight + verticalSpacing
+                rowHeight = 0
+            }
+            view.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
+            rowHeight = max(rowHeight, size.height)
+            x += size.width + horizontalSpacing
+        }
+    }
 }
 
 /// Standalone native macOS window for reviewing daily AI work duration,
@@ -54,6 +99,20 @@ struct UsageDashboardView: View {
         var id: String { rawValue }
     }
 
+    private static let topSeriesLimit = 6
+    private static let otherColor = Color(red: 0.42, green: 0.46, blue: 0.53)
+    private static let neutralDurationColor = Color(red: 0.43, green: 0.78, blue: 0.72)
+
+    /// Six high-separation muted dark-mode colors so no two top models ever share a hue.
+    private static let distinctModelPalette: [(family: ModelFamily, color: Color)] = [
+        (.claude, Color(red: 0.68, green: 0.49, blue: 1.00)),   // Soft Violet
+        (.gpt, Color(red: 0.48, green: 0.66, blue: 1.00)),      // Cobalt Blue
+        (.gemini, Color(red: 0.36, green: 0.78, blue: 1.00)),   // Sky Cyan
+        (.deepseek, Color(red: 0.24, green: 0.83, blue: 0.65)), // Mint Green
+        (.doubao, Color(red: 0.96, green: 0.54, blue: 0.41)),   // Warm Coral
+        (.glm, Color(red: 0.91, green: 0.72, blue: 0.42))       // Soft Amber
+    ]
+
     @ObservedObject var store: UsageDashboardStore
     @StateObject private var ui: UsageDashboardUIState
 
@@ -81,7 +140,7 @@ struct UsageDashboardView: View {
                 Rectangle().fill(Color.white.opacity(0.07)).frame(height: 1)
 
                 ScrollView(.vertical, showsIndicators: true) {
-                    VStack(alignment: .leading, spacing: 20) {
+                    VStack(alignment: .leading, spacing: 18) {
                         if scopedRecords.isEmpty && !store.isScanning {
                             emptyStateView
                         } else {
@@ -91,7 +150,7 @@ struct UsageDashboardView: View {
                         }
                     }
                     .padding(.horizontal, 24)
-                    .padding(.vertical, 20)
+                    .padding(.vertical, 18)
                 }
 
                 Rectangle().fill(Color.white.opacity(0.07)).frame(height: 1)
@@ -115,7 +174,7 @@ struct UsageDashboardView: View {
         }
     }
 
-    // MARK: - Scoped Aggregates
+    // MARK: - Scoped Aggregates & Guaranteed-Distinct Color Mapping
 
     private var dateKeysInRange: [String] {
         let cal = Calendar.autoupdatingCurrent
@@ -159,6 +218,7 @@ struct UsageDashboardView: View {
         let title: String
         let subtitleTag: String?
         let color: Color
+        let isTopSeries: Bool
         let tokens: TokenCounts
         let workSeconds: Int
         let requests: Int
@@ -171,7 +231,7 @@ struct UsageDashboardView: View {
             struct Acc {
                 let model: String
                 let displayName: String
-                let colorHex: String
+                let family: ModelFamily
                 var attributions: Set<String>
                 var counts: TokenCounts
                 var requests: Int
@@ -189,7 +249,7 @@ struct UsageDashboardView: View {
                         map[desc.canonicalID] = Acc(
                             model: desc.canonicalID,
                             displayName: desc.displayName,
-                            colorHex: desc.colorHex,
+                            family: desc.family,
                             attributions: [item.attribution],
                             counts: item.counts,
                             requests: item.requests
@@ -197,20 +257,41 @@ struct UsageDashboardView: View {
                     }
                 }
             }
-            return map.values.map { acc in
+            let sorted = map.values.sorted {
+                $0.counts.total == $1.counts.total ? $0.displayName < $1.displayName : $0.counts.total > $1.counts.total
+            }
+            // Assign guaranteed-distinct colors to Top 6 models so no two top
+            // models collide visually; models #7..N share the calm "Other" slate
+            // matching the chart's "其他" segment 1-to-1.
+            var usedSlotIndices: Set<Int> = []
+            return sorted.enumerated().map { idx, acc in
                 let tags = acc.attributions.sorted().compactMap { Self.compactAttributionTag($0) }
                 let tagText = tags.count <= 1 ? (tags.first ?? "") : "\(tags.first ?? "") +\(tags.count - 1)"
+                let color: Color
+                let isTop = idx < Self.topSeriesLimit
+                if isTop {
+                    if let preferred = Self.distinctModelPalette.firstIndex(where: { $0.family == acc.family && !usedSlotIndices.contains(Self.paletteIndex($0.family)) }) {
+                        usedSlotIndices.insert(preferred)
+                        color = Self.distinctModelPalette[preferred].color
+                    } else if let fallback = Self.distinctModelPalette.indices.first(where: { !usedSlotIndices.contains($0) }) {
+                        usedSlotIndices.insert(fallback)
+                        color = Self.distinctModelPalette[fallback].color
+                    } else {
+                        color = Self.otherColor
+                    }
+                } else {
+                    color = Self.otherColor
+                }
                 return RankedItem(
                     key: acc.model,
                     title: acc.displayName,
                     subtitleTag: tagText.isEmpty ? nil : tagText,
-                    color: Color(usageHex: acc.colorHex),
+                    color: color,
+                    isTopSeries: isTop,
                     tokens: acc.counts,
                     workSeconds: 0,
                     requests: acc.requests
                 )
-            }.sorted {
-                $0.tokens.total == $1.tokens.total ? $0.title < $1.title : $0.tokens.total > $1.tokens.total
             }
 
         case .agent:
@@ -230,11 +311,15 @@ struct UsageDashboardView: View {
             }
             let keys = Set(tokenMap.keys).union(secMap.keys)
             return keys.map { attr in
-                RankedItem(
+                // Exact 1-to-1 match with the Dynamic Island's own agent identity colors.
+                let color: Color = attr.agentKind.map { HUDColorTokens.agent($0) }
+                    ?? Color(usageHex: attr.colorHex)
+                return RankedItem(
                     key: attr.rawValue,
                     title: L(attr.displayName),
                     subtitleTag: nil,
-                    color: Color(usageHex: attr.colorHex),
+                    color: color,
+                    isTopSeries: true,
                     tokens: tokenMap[attr] ?? .zero,
                     workSeconds: secMap[attr] ?? 0,
                     requests: reqMap[attr] ?? 0
@@ -246,6 +331,10 @@ struct UsageDashboardView: View {
                 return $0.tokens.total == $1.tokens.total ? $0.workSeconds > $1.workSeconds : $0.tokens.total > $1.tokens.total
             }
         }
+    }
+
+    private static func paletteIndex(_ family: ModelFamily) -> Int {
+        distinctModelPalette.firstIndex(where: { $0.family == family }) ?? -1
     }
 
     private var nonTelemetryAgentNames: [String] {
@@ -386,21 +475,21 @@ struct UsageDashboardView: View {
         .overlay(Capsule().stroke(Color.white.opacity(0.08), lineWidth: 1))
     }
 
-    // MARK: - 2. Calm 3-Column KPI Strip
+    // MARK: - 2. Calm 3-Column KPI Strip (Neutral White Totals — Never Collide With Agent Colors)
 
     private var kpiStrip: some View {
         HStack(spacing: 0) {
             kpiColumn(
                 title: "AI 工作时间",
                 value: TokenFormatter.durationLabel(seconds: totalWorkSeconds),
-                tint: HUDColorTokens.info,
+                tint: .white.opacity(0.95),
                 detail: workDurationSubtitle
             )
             kpiDivider
             kpiColumn(
                 title: "Token 总用量",
                 value: TokenFormatter.compact(totalTokens.total),
-                tint: HUDColorTokens.claude,
+                tint: .white.opacity(0.95),
                 detail: LF("新增 %@ · 缓存读 %@",
                            TokenFormatter.compact(totalTokens.freshTotal),
                            TokenFormatter.compact(totalTokens.cacheRead))
@@ -409,11 +498,11 @@ struct UsageDashboardView: View {
             kpiColumn(
                 title: "活跃模型与轮次",
                 value: LF("%lld 个模型 · %lld 轮", uniqueModelCount, totalTurns),
-                tint: HUDColorTokens.workBuddy,
+                tint: .white.opacity(0.95),
                 detail: topModelSubtitle
             )
         }
-        .padding(.vertical, 16)
+        .padding(.vertical, 15)
         .background(Color.white.opacity(0.032), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Color.white.opacity(0.075), lineWidth: 1))
     }
@@ -421,16 +510,16 @@ struct UsageDashboardView: View {
     private var kpiDivider: some View {
         Rectangle()
             .fill(Color.white.opacity(0.07))
-            .frame(width: 1, height: 48)
+            .frame(width: 1, height: 44)
     }
 
     private func kpiColumn(title: String, value: String, tint: Color, detail: String) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 5) {
             Text(L(title))
                 .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.white.opacity(0.48))
+                .foregroundStyle(.white.opacity(0.46))
             Text(value)
-                .font(.system(size: 24, weight: .semibold, design: .rounded))
+                .font(.system(size: 23, weight: .semibold, design: .rounded))
                 .monospacedDigit()
                 .foregroundStyle(tint)
                 .lineLimit(1)
@@ -469,19 +558,54 @@ struct UsageDashboardView: View {
         return LF("主力 %@ · 占 %lld%%", top.name, share)
     }
 
-    // MARK: - 3. Main Visualizations (Trend + Share)
+    // MARK: - 3. Main Visualizations (Trend + Explicit Color-Dot Legend + Complete Share List)
+
+    private struct LegendEntry: Identifiable, Equatable {
+        let key: String
+        let label: String
+        let color: Color
+        let filterable: Bool
+        var id: String { key }
+    }
+
+    private var activeChartLegend: [LegendEntry] {
+        let items = rankedItems
+        if ui.metric == .duration {
+            if let filterKey = ui.selectedEntityKey, ui.dimension == .agent,
+               let match = items.first(where: { $0.key == filterKey }) {
+                return [LegendEntry(key: match.key, label: match.title, color: match.color, filterable: true)]
+            }
+            return [LegendEntry(key: "__duration__", label: L("AI 工作总时长（并行去重）"), color: Self.neutralDurationColor, filterable: false)]
+        }
+
+        let topItems = items.filter { $0.isTopSeries && $0.tokens.total > 0 }
+        var entries = topItems.map { item in
+            LegendEntry(key: item.key, label: item.title, color: item.color, filterable: true)
+        }
+        let hasOther = items.contains { !$0.isTopSeries && $0.tokens.total > 0 }
+        if hasOther && ui.selectedEntityKey == nil {
+            let otherCount = items.filter { !$0.isTopSeries && $0.tokens.total > 0 }.count
+            entries.append(LegendEntry(
+                key: "__other__",
+                label: LF("其他 %lld 个", otherCount),
+                color: Self.otherColor,
+                filterable: false
+            ))
+        }
+        return entries
+    }
 
     private var chartsRow: some View {
         HStack(alignment: .top, spacing: 16) {
             trendCard
                 .frame(maxWidth: .infinity)
             shareCard
-                .frame(width: 344)
+                .frame(width: 348)
         }
     }
 
     private var trendCard: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 11) {
             HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(L(ui.range == .today ? "今日分时段活跃" : "每日趋势"))
@@ -504,7 +628,7 @@ struct UsageDashboardView: View {
                             Image(systemName: "xmark").font(.system(size: 8, weight: .bold))
                         }
                         .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.85))
+                        .foregroundStyle(.white.opacity(0.88))
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
                         .background(match.color.opacity(0.22), in: Capsule())
@@ -515,12 +639,43 @@ struct UsageDashboardView: View {
                 segmentedControl(items: ChartMetric.allCases, selection: $ui.metric) { L($0.rawValue) }
             }
 
+            // Explicit color-dot legend covering 100% of colors drawn in the chart below
+            if !activeChartLegend.isEmpty {
+                LegendFlowLayout(horizontalSpacing: 12, verticalSpacing: 5) {
+                    ForEach(activeChartLegend) { entry in
+                        let selected = ui.selectedEntityKey == entry.key
+                        let dimmed = ui.selectedEntityKey != nil && !selected
+                        Button {
+                            guard entry.filterable else { return }
+                            ui.selectedEntityKey = selected ? nil : entry.key
+                        } label: {
+                            HStack(spacing: 5) {
+                                Circle()
+                                    .fill(entry.color)
+                                    .frame(width: 7, height: 7)
+                                Text(entry.label)
+                                    .font(.system(size: 10.5, weight: selected ? .semibold : .regular))
+                                    .foregroundStyle(.white.opacity(dimmed ? 0.34 : 0.78))
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, selected ? 6 : 0)
+                            .padding(.vertical, selected ? 2 : 0)
+                            .background(selected ? entry.color.opacity(0.18) : Color.clear, in: Capsule())
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!entry.filterable)
+                    }
+                }
+                .padding(.top, 1)
+            }
+
             if ui.range == .today {
                 todayHourlyChart
-                    .frame(height: 204)
+                    .frame(height: 196)
             } else {
                 multiDayStackedChart
-                    .frame(height: 204)
+                    .frame(height: 196)
             }
         }
         .padding(18)
@@ -536,36 +691,105 @@ struct UsageDashboardView: View {
                           hour, TokenFormatter.compact(bucket.tokens),
                           TokenFormatter.compactDuration(seconds: bucket.workSeconds), bucket.requests)
             }
-            return L("按本地小时汇总；横轴为 00–23 时")
+            return L("按本地小时汇总；色点与上方图例一一对应")
         }
         if let dayKey = ui.hoveredDayKey, let rec = recordByDate[dayKey] {
             return LF("%@ · %@ tokens · AI 工作 %@",
                       dayKey, TokenFormatter.compact(rec.tokens.total),
                       TokenFormatter.durationLabel(seconds: rec.workDuration.totalSeconds))
         }
-        return L(ui.metric == .tokens ? "柱段按占比着色；点击右侧条目可筛选单条曲线" : "并行执行只计一次；含 Hook 与本地观察时长")
+        return L(ui.metric == .tokens ? "点按上方色点图例或右侧条目可筛选单条分布" : "并行执行只计一次；含 Hook 与本地观察时长")
     }
 
     private var todayRecord: DailyUsageRecord? {
         recordByDate[store.todayKey]
     }
 
-    private var todayHourlyChart: some View {
+    private struct HourlySeriesPoint: Identifiable {
+        let id: String
+        let hour: Int
+        let color: Color
+        let value: Double
+    }
+
+    private var todayHourlyPoints: [HourlySeriesPoint] {
         let hourMap = Dictionary(uniqueKeysWithValues: (todayRecord?.tokens.byHour ?? []).map { ($0.hour, $0) })
-        let points: [DailyHourlyUsage] = (0..<24).map { h in
-            hourMap[h] ?? DailyHourlyUsage(hour: h)
+        let items = rankedItems
+        let topKeys = Set(items.filter(\.isTopSeries).map(\.key))
+        let colorMap = Dictionary(uniqueKeysWithValues: items.map { ($0.key, $0.color) })
+        let orderedTopKeys = items.filter(\.isTopSeries).map(\.key)
+        var points: [HourlySeriesPoint] = []
+
+        for hour in 0..<24 {
+            guard let bucket = hourMap[hour] else {
+                points.append(HourlySeriesPoint(id: "\(hour)::empty", hour: hour, color: .clear, value: 0))
+                continue
+            }
+            if ui.metric == .duration {
+                let durColor: Color = {
+                    if let filterKey = ui.selectedEntityKey, ui.dimension == .agent {
+                        return colorMap[filterKey] ?? Self.neutralDurationColor
+                    }
+                    return Self.neutralDurationColor
+                }()
+                points.append(HourlySeriesPoint(
+                    id: "\(hour)::dur",
+                    hour: hour,
+                    color: durColor,
+                    value: Double(bucket.workSeconds) / 60.0
+                ))
+                continue
+            }
+
+            let sourceMap = ui.dimension == .model ? bucket.byModel : bucket.byAgent
+            if let sourceMap, !sourceMap.isEmpty {
+                var grouped: [String: Int64] = [:]
+                for (rawKey, tok) in sourceMap where tok > 0 {
+                    let k = ui.dimension == .model ? ModelDisplayCatalog.describe(rawKey).canonicalID : rawKey
+                    if let filterKey = ui.selectedEntityKey, k != filterKey { continue }
+                    let bucketKey = (ui.selectedEntityKey != nil || topKeys.contains(k)) ? k : "__other__"
+                    grouped[bucketKey, default: 0] += tok
+                }
+                if grouped.isEmpty {
+                    points.append(HourlySeriesPoint(id: "\(hour)::zero", hour: hour, color: .clear, value: 0))
+                } else {
+                    let ordered = orderedTopKeys.filter { grouped[$0] != nil } +
+                        (grouped["__other__"] != nil ? ["__other__"] : []) +
+                        grouped.keys.filter { !topKeys.contains($0) && $0 != "__other__" }
+                    for sk in ordered {
+                        let col = sk == "__other__" ? Self.otherColor : (colorMap[sk] ?? Self.otherColor)
+                        points.append(HourlySeriesPoint(
+                            id: "\(hour)::\(sk)",
+                            hour: hour,
+                            color: col,
+                            value: Double(grouped[sk] ?? 0)
+                        ))
+                    }
+                }
+            } else if bucket.tokens > 0 && ui.selectedEntityKey == nil {
+                // Backward-compatible fallback for older persisted daily JSONs without hourly breakdown.
+                points.append(HourlySeriesPoint(
+                    id: "\(hour)::fallback",
+                    hour: hour,
+                    color: Self.otherColor,
+                    value: Double(bucket.tokens)
+                ))
+            } else {
+                points.append(HourlySeriesPoint(id: "\(hour)::zero", hour: hour, color: .clear, value: 0))
+            }
         }
-        let barColor = ui.metric == .tokens ? HUDColorTokens.claude : HUDColorTokens.info
+        return points
+    }
+
+    private var todayHourlyChart: some View {
+        let points = todayHourlyPoints
 
         return Chart(points) { pt in
-            let yValue: Double = ui.metric == .tokens
-                ? Double(pt.tokens)
-                : Double(pt.workSeconds) / 60.0
             BarMark(
                 x: .value("Hour", pt.hour),
-                y: .value("Value", yValue)
+                y: .value("Value", pt.value)
             )
-            .foregroundStyle(ui.hoveredHour == pt.hour ? barColor : barColor.opacity(0.78))
+            .foregroundStyle(ui.hoveredHour == nil || ui.hoveredHour == pt.hour ? pt.color : pt.color.opacity(0.4))
             .cornerRadius(4)
         }
         .chartXScale(domain: -0.5...23.5)
@@ -601,8 +825,7 @@ struct UsageDashboardView: View {
                         case .active(let loc):
                             let xPos = loc.x - geo[proxy.plotAreaFrame].origin.x
                             if let raw: Double = proxy.value(atX: xPos) {
-                                let clamped = min(23, max(0, Int(raw.rounded())))
-                                ui.hoveredHour = clamped
+                                ui.hoveredHour = min(23, max(0, Int(raw.rounded())))
                             }
                         case .ended:
                             ui.hoveredHour = nil
@@ -617,14 +840,15 @@ struct UsageDashboardView: View {
         let dateKey: String
         let shortLabel: String
         let seriesKey: String
-        let seriesLabel: String
         let color: Color
         let value: Double
     }
 
     private var dailyChartPoints: [DailyChartSeriesPoint] {
-        let topKeys = Array(rankedItems.prefix(7).map(\.key))
-        let topColorMap = Dictionary(uniqueKeysWithValues: rankedItems.map { ($0.key, ($0.title, $0.color)) })
+        let items = rankedItems
+        let orderedTopKeys = items.filter(\.isTopSeries).map(\.key)
+        let topKeySet = Set(orderedTopKeys)
+        let colorMap = Dictionary(uniqueKeysWithValues: items.map { ($0.key, $0.color) })
         var points: [DailyChartSeriesPoint] = []
 
         for key in dateKeysInRange {
@@ -632,7 +856,7 @@ struct UsageDashboardView: View {
             guard let rec = recordByDate[key] else {
                 points.append(DailyChartSeriesPoint(
                     id: "\(key)::empty", dateKey: key, shortLabel: short,
-                    seriesKey: "empty", seriesLabel: "", color: .clear, value: 0
+                    seriesKey: "empty", color: .clear, value: 0
                 ))
                 continue
             }
@@ -640,51 +864,48 @@ struct UsageDashboardView: View {
             if ui.metric == .duration {
                 if let filterKey = ui.selectedEntityKey, ui.dimension == .agent {
                     let sec = rec.workDuration.byAgent[filterKey] ?? 0
-                    let info = topColorMap[filterKey]
                     points.append(DailyChartSeriesPoint(
                         id: "\(key)::\(filterKey)", dateKey: key, shortLabel: short,
-                        seriesKey: filterKey, seriesLabel: info?.0 ?? filterKey,
-                        color: info?.1 ?? HUDColorTokens.info,
+                        seriesKey: filterKey,
+                        color: colorMap[filterKey] ?? Self.neutralDurationColor,
                         value: Double(sec) / 60.0
                     ))
                 } else {
                     points.append(DailyChartSeriesPoint(
                         id: "\(key)::total-dur", dateKey: key, shortLabel: short,
-                        seriesKey: "duration", seriesLabel: L("AI 工作时长"),
-                        color: HUDColorTokens.info,
+                        seriesKey: "duration",
+                        color: Self.neutralDurationColor,
                         value: Double(rec.workDuration.totalSeconds) / 60.0
                     ))
                 }
                 continue
             }
 
-            // Token stacked breakdown by selected dimension
             var bucketTotals: [String: Int64] = [:]
             for m in rec.tokens.byModel {
                 let k = ui.dimension == .model ? ModelDisplayCatalog.describe(m.model).canonicalID : m.attribution
                 if let filterKey = ui.selectedEntityKey, k != filterKey { continue }
-                let groupedKey = (ui.selectedEntityKey != nil || topKeys.contains(k)) ? k : "__other__"
+                let groupedKey = (ui.selectedEntityKey != nil || topKeySet.contains(k)) ? k : "__other__"
                 bucketTotals[groupedKey, default: 0] += m.total
             }
             if bucketTotals.isEmpty {
                 points.append(DailyChartSeriesPoint(
                     id: "\(key)::zero", dateKey: key, shortLabel: short,
-                    seriesKey: "empty", seriesLabel: "", color: .clear, value: 0
+                    seriesKey: "empty", color: .clear, value: 0
                 ))
             } else {
-                let orderedKeys = topKeys.filter { bucketTotals[$0] != nil } +
+                let orderedKeys = orderedTopKeys.filter { bucketTotals[$0] != nil } +
                     (bucketTotals["__other__"] != nil ? ["__other__"] : []) +
-                    bucketTotals.keys.filter { !topKeys.contains($0) && $0 != "__other__" }
+                    bucketTotals.keys.filter { !topKeySet.contains($0) && $0 != "__other__" }
                 for sk in orderedKeys {
                     let val = bucketTotals[sk] ?? 0
-                    let info = topColorMap[sk]
+                    let col = sk == "__other__" ? Self.otherColor : (colorMap[sk] ?? Self.otherColor)
                     points.append(DailyChartSeriesPoint(
                         id: "\(key)::\(sk)",
                         dateKey: key,
                         shortLabel: short,
                         seriesKey: sk,
-                        seriesLabel: sk == "__other__" ? L("其他") : (info?.0 ?? sk),
-                        color: sk == "__other__" ? Color(red: 0.34, green: 0.37, blue: 0.44).opacity(0.65) : (info?.1 ?? HUDColorTokens.neutral),
+                        color: col,
                         value: Double(val)
                     ))
                 }
@@ -705,7 +926,7 @@ struct UsageDashboardView: View {
                 x: .value("Date", pt.shortLabel),
                 y: .value("Value", pt.value)
             )
-            .foregroundStyle(ui.hoveredDayKey == nil || ui.hoveredDayKey == pt.dateKey ? pt.color : pt.color.opacity(0.45))
+            .foregroundStyle(ui.hoveredDayKey == nil || ui.hoveredDayKey == pt.dateKey ? pt.color : pt.color.opacity(0.4))
             .cornerRadius(ui.range == .month ? 2.5 : 5)
         }
         .chartXAxis {
@@ -759,7 +980,7 @@ struct UsageDashboardView: View {
         return mins >= 60 ? "\(mins / 60)h" : "\(mins)m"
     }
 
-    // MARK: - Right Card: Model / Agent Share
+    // MARK: - Right Card: High-Density Flat List Matching Every Chart Color 1-to-1
 
     private var shareCard: some View {
         let items = rankedItems
@@ -770,25 +991,30 @@ struct UsageDashboardView: View {
             return Double(max(1, items.reduce(Int64(0)) { $0 + $1.tokens.total }))
         }()
 
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack {
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
                 Text(L(ui.dimension == .model ? "模型用量占比" : "Agent 用量占比"))
                     .font(.system(size: 13, weight: .semibold, design: .rounded))
                     .foregroundStyle(.white)
+                if items.count > 0 {
+                    Text(LF("共 %lld 项", items.count))
+                        .font(.system(size: 10.5).monospacedDigit())
+                        .foregroundStyle(.white.opacity(0.38))
+                }
                 Spacer()
                 Text(L("点击筛选"))
                     .font(.system(size: 10))
                     .foregroundStyle(.white.opacity(0.36))
             }
 
-            // Horizontal stacked proportion bar (capped to Top 6 + Other so it never overflows)
+            // Horizontal stacked proportion bar matching the exact Left Chart Top-6 + Other colors
             GeometryReader { proxy in
                 let active = items.filter { itemValue($0) > 0 }
-                let topSegments = Array(active.prefix(6))
-                let restTotal = active.dropFirst(6).reduce(0.0) { $0 + itemValue($1) }
+                let topSegments = active.filter(\.isTopSeries)
+                let restTotal = active.filter { !$0.isTopSeries }.reduce(0.0) { $0 + itemValue($1) }
                 let segments: [(id: String, color: Color, val: Double, dimmed: Bool)] = topSegments.map { item in
                     (item.key, item.color, itemValue(item), ui.selectedEntityKey != nil && ui.selectedEntityKey != item.key)
-                } + (restTotal > 0 ? [("__other_bar__", Color(red: 0.38, green: 0.41, blue: 0.48), restTotal, ui.selectedEntityKey != nil)] : [])
+                } + (restTotal > 0 ? [("__other_bar__", Self.otherColor, restTotal, ui.selectedEntityKey != nil)] : [])
                 let gap: CGFloat = 2
                 let usable = max(0, proxy.size.width - gap * CGFloat(max(0, segments.count - 1)))
                 ZStack(alignment: .leading) {
@@ -812,29 +1038,31 @@ struct UsageDashboardView: View {
                     .foregroundStyle(.white.opacity(0.45))
                     .padding(.vertical, 24)
             } else {
+                // Flat hairline-separated rows (shows 6 full items cleanly without boxy card clutter)
                 ScrollView(.vertical, showsIndicators: false) {
-                    VStack(spacing: 8) {
-                        ForEach(items) { item in
+                    VStack(spacing: 0) {
+                        ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
                             let val = itemValue(item)
                             let pct = denominator > 0 ? Int((val / denominator * 100).rounded()) : 0
                             let isSelected = ui.selectedEntityKey == item.key
                             Button {
                                 ui.selectedEntityKey = isSelected ? nil : item.key
                             } label: {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    HStack(spacing: 6) {
+                                VStack(alignment: .leading, spacing: 2.5) {
+                                    HStack(spacing: 5) {
                                         Circle()
                                             .fill(item.color)
-                                            .frame(width: 7, height: 7)
+                                            .frame(width: 7.5, height: 7.5)
                                         Text(item.title)
-                                            .font(.system(size: 12, weight: .medium))
+                                            .font(.system(size: 11.5, weight: .medium))
                                             .foregroundStyle(.white.opacity(0.92))
                                             .lineLimit(1)
                                             .truncationMode(.tail)
+                                            .frame(minWidth: 0, alignment: .leading)
                                         if let tag = item.subtitleTag {
                                             Text(L(tag))
-                                                .font(.system(size: 9.5, weight: .medium))
-                                                .foregroundStyle(.white.opacity(0.48))
+                                                .font(.system(size: 9, weight: .medium))
+                                                .foregroundStyle(.white.opacity(0.46))
                                                 .padding(.horizontal, 5)
                                                 .padding(.vertical, 1)
                                                 .background(Color.white.opacity(0.06), in: Capsule())
@@ -842,71 +1070,79 @@ struct UsageDashboardView: View {
                                                 .fixedSize()
                                         }
                                         Spacer(minLength: 4)
-                                        HStack(spacing: 6) {
+                                        HStack(spacing: 5) {
                                             Text("\(pct)%")
-                                                .font(.system(size: 11).monospacedDigit())
-                                                .foregroundStyle(.white.opacity(0.48))
+                                                .font(.system(size: 10.5).monospacedDigit())
+                                                .foregroundStyle(.white.opacity(0.46))
                                                 .lineLimit(1)
                                                 .fixedSize()
                                             Text(ui.dimension == .agent && ui.metric == .duration
                                                  ? TokenFormatter.compactDuration(seconds: item.workSeconds)
                                                  : TokenFormatter.compact(item.tokens.total))
-                                                .font(.system(size: 12, weight: .semibold).monospacedDigit())
-                                                .foregroundStyle(.white.opacity(0.9))
+                                                .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                                                .foregroundStyle(.white.opacity(0.92))
                                                 .lineLimit(1)
                                                 .fixedSize()
                                         }
                                         .layoutPriority(2)
                                     }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
 
-                                    // Compact detail line (fresh vs cache)
                                     HStack(spacing: 6) {
                                         if !item.tokens.isEmpty {
                                             Text(LF("输入 %@ · 输出 %@ · 缓存 %@",
                                                     TokenFormatter.compact(item.tokens.input),
                                                     TokenFormatter.compact(item.tokens.output),
                                                     TokenFormatter.compact(item.tokens.cacheRead)))
-                                                .font(.system(size: 10).monospacedDigit())
-                                                .foregroundStyle(.white.opacity(0.42))
+                                                .font(.system(size: 9.5).monospacedDigit())
+                                                .foregroundStyle(.white.opacity(0.40))
                                                 .lineLimit(1)
                                         } else if item.workSeconds > 0 {
                                             Text(LF("工作时长 %@ · 未上报 Token", TokenFormatter.durationLabel(seconds: item.workSeconds)))
-                                                .font(.system(size: 10))
-                                                .foregroundStyle(.white.opacity(0.42))
+                                                .font(.system(size: 9.5))
+                                                .foregroundStyle(.white.opacity(0.40))
                                                 .lineLimit(1)
                                         }
-                                        Spacer()
+                                        Spacer(minLength: 4)
                                         if item.requests > 0 {
                                             Text(LF("%lld 次", item.requests))
-                                                .font(.system(size: 10).monospacedDigit())
-                                                .foregroundStyle(.white.opacity(0.36))
+                                                .font(.system(size: 9.5).monospacedDigit())
+                                                .foregroundStyle(.white.opacity(0.35))
+                                                .lineLimit(1)
                                                 .fixedSize()
                                         }
                                     }
+                                    .padding(.leading, 13)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
                                 }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 8)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 6)
                                 .background(
-                                    isSelected ? item.color.opacity(0.14) : Color.white.opacity(0.025),
-                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .stroke(isSelected ? item.color.opacity(0.45) : Color.clear, lineWidth: 1)
+                                    isSelected ? item.color.opacity(0.16) : Color.clear,
+                                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                                 )
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+
+                            if idx < items.count - 1 {
+                                Rectangle()
+                                    .fill(Color.white.opacity(0.05))
+                                    .frame(height: 1)
+                                    .padding(.horizontal, 8)
+                            }
                         }
                     }
-                    .padding(.bottom, 12)
+                    .frame(width: 312, alignment: .leading)
+                    .padding(.bottom, 10)
                 }
-                .frame(height: 184)
+                .frame(width: 312, height: 232)
                 .mask(
                     VStack(spacing: 0) {
                         Color.black
                         LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
-                            .frame(height: 16)
+                            .frame(height: 14)
                     }
                 )
             }
@@ -948,7 +1184,6 @@ struct UsageDashboardView: View {
             }
 
             VStack(spacing: 0) {
-                // Header row
                 HStack(spacing: 12) {
                     Text("日期").frame(width: 96, alignment: .leading)
                     Text("AI 工作时间").frame(width: 112, alignment: .leading)
@@ -995,14 +1230,25 @@ struct UsageDashboardView: View {
 
                                 Text(TokenFormatter.compact(rec.tokens.total))
                                     .font(.system(size: 12, weight: .semibold).monospacedDigit())
-                                    .foregroundStyle(HUDColorTokens.claude)
+                                    .foregroundStyle(.white.opacity(0.92))
                                     .frame(width: 110, alignment: .trailing)
 
-                                Text(rec.tokens.byModel.first?.displayName ?? "—")
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(.white.opacity(0.76))
-                                    .lineLimit(1)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                HStack(spacing: 6) {
+                                    if let top = rec.tokens.byModel.first {
+                                        Circle()
+                                            .fill(colorForModel(top.model))
+                                            .frame(width: 6, height: 6)
+                                        Text(top.displayName)
+                                            .font(.system(size: 12))
+                                            .foregroundStyle(.white.opacity(0.78))
+                                            .lineLimit(1)
+                                    } else {
+                                        Text("—")
+                                            .font(.system(size: 12))
+                                            .foregroundStyle(.white.opacity(0.45))
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
 
                                 syncCell(for: rec.date)
                                     .frame(width: 66, alignment: .trailing)
@@ -1027,6 +1273,14 @@ struct UsageDashboardView: View {
             .background(Color.white.opacity(0.032), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Color.white.opacity(0.075), lineWidth: 1))
         }
+    }
+
+    private func colorForModel(_ rawModel: String) -> Color {
+        let canonical = ModelDisplayCatalog.describe(rawModel).canonicalID
+        if ui.dimension == .model, let match = rankedItems.first(where: { $0.key == canonical }) {
+            return match.color
+        }
+        return Color(usageHex: ModelDisplayCatalog.describe(rawModel).colorHex)
     }
 
     private func syncCell(for dateKey: String) -> some View {
@@ -1065,11 +1319,10 @@ struct UsageDashboardView: View {
             if !rec.tokens.byModel.isEmpty {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 8)], alignment: .leading, spacing: 8) {
                     ForEach(rec.tokens.byModel) { model in
-                        let desc = ModelDisplayCatalog.describe(model.model)
-                        let attrName = UsageAttribution(rawValue: model.attribution)?.displayName ?? model.attribution
+                        let attrName = Self.compactAttributionTag(model.attribution) ?? model.attribution
                         HStack(spacing: 8) {
                             Circle()
-                                .fill(Color(usageHex: desc.colorHex))
+                                .fill(colorForModel(model.model))
                                 .frame(width: 6, height: 6)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("\(model.displayName) · \(L(attrName))")

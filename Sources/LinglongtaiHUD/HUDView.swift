@@ -294,11 +294,13 @@ private struct HUDActivityContent: View {
 
 }
 
-private struct HUDExpandedContent: View {
+struct HUDExpandedContent: View {
     @ObservedObject var store: TaskStore
     @ObservedObject private var presence = AgentPresence.shared
     @ObservedObject private var conversationTitles = ConversationTitleStore.shared
     @ObservedObject private var stepList = StepListDisclosure.shared
+    @ObservedObject private var usageStore = UsageDashboardStore.shared
+    var initialUsageBarMode: TodayUsageBar.DisplayMode = .tokens
 
     var body: some View {
         let sections = TaskVisualSection.grouped(store.sortedTasks.map { task in
@@ -318,6 +320,23 @@ private struct HUDExpandedContent: View {
                         .lineLimit(1)
                 }
                 Spacer()
+                if !store.demoPreviewActive && usageStore.todayTokens.total > 0 {
+                    Button {
+                        if store.presentation == .heavy { store.toggleExpanded() }
+                        IslandAppActions.showUsageDashboard()
+                    } label: {
+                        Metric(
+                            value: TokenFormatter.compact(usageStore.todayTokens.total),
+                            label: "今日 Token",
+                            tint: .white.opacity(0.92)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .help(LF("今日总消耗 %@ tokens（有效输入输出 %@ · 缓存读取 %@）；点击打开用量复盘",
+                             TokenFormatter.compact(usageStore.todayTokens.total),
+                             TokenFormatter.compact(usageStore.todayTokens.freshTotal),
+                             TokenFormatter.compact(usageStore.todayTokens.cacheRead)))
+                }
                 Metric(value: String(sections.first { $0.group == .active }?.items.count ?? 0), label: "进行中", tint: HUDColorTokens.info)
                 Metric(value: String(sections.first { $0.group == .ended }?.items.count ?? 0), label: "已结束", tint: HUDColorTokens.neutral)
                 Button(action: store.toggleExpanded) {
@@ -339,6 +358,7 @@ private struct HUDExpandedContent: View {
             TodayUsageBar(
                 usage: store.todayAgentUsage,
                 showsDuration: !store.demoPreviewActive,
+                initialMode: initialUsageBarMode,
                 onOpenDashboard: {
                     if store.presentation == .heavy { store.toggleExpanded() }
                     IslandAppActions.showUsageDashboard()

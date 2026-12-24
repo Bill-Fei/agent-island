@@ -497,3 +497,14 @@
 "网络离线，记录已保存在本地并进入待同步队列" = "Offline; records are saved locally and queued for retry";
 "远端文件存在并发冲突，请稍后重试" = "Remote file conflict; retry shortly";
 "隐私校验拦截：检测到非白名单字段，已中止上传" = "Privacy guard blocked upload due to non-allowlisted fields";
+"今日 Token" = "Tokens Today";
+"今天还没有 Token 消耗记录" = "No token usage recorded today yet";
+"今日 %@ tokens" = "Today · %@ tokens";
+"今日各来源 Token 消耗占比（有效输入输出 %@ · 缓存读取 %@）；可切换查看活跃轮次。" = "Today's token share by source (%@ fresh I/O · %@ cache read). Switch to view active turns.";
+"今日总消耗 %@ tokens" = "Total today: %@ tokens";
+"今日暂无 Token 消耗记录" = "No token usage today";
+"AI 工作总时长（并行去重）" = "Total AI working time (overlaps merged)";
+"共 %lld 项" = "%lld total";
+"其他 %lld 个" = "Other (%lld)";
+"按本地小时汇总；色点与上方图例一一对应" = "Grouped by local hour; colors match the legend above";
+"点按上方色点图例或右侧条目可筛选单条分布" = "Click any color dot above or item on the right to filter";
