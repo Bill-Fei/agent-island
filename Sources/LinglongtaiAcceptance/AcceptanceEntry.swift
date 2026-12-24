@@ -287,6 +287,7 @@ struct LinglongtaiAcceptance {
         runWorkBuddyTitleRevisionChecks { name, condition in check(name, condition) }
         runClaudeTitleRevisionChecks { name, condition in check(name, condition) }
         runApprovalShortcutChecks { name, condition in check(name, condition) }
+        runUsageTelemetryChecks { name, condition in check(name, condition) }
 
         print("\n\(checks) acceptance checks passed")
     }

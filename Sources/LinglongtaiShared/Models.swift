@@ -352,6 +352,13 @@ public enum LinglongtaiPaths {
     public static var eventOffset: URL { applicationSupport.appendingPathComponent("events.offset") }
     public static var commands: URL { applicationSupport.appendingPathComponent("commands.jsonl") }
     public static var hookTurns: URL { applicationSupport.appendingPathComponent("hook-turns.json") }
+    public static var usageDirectory: URL { applicationSupport.appendingPathComponent("usage", isDirectory: true) }
+    public static var dailyUsageDirectory: URL { usageDirectory.appendingPathComponent("daily", isDirectory: true) }
+    public static var usageIndex: URL { usageDirectory.appendingPathComponent("index.json") }
+    public static var usageScannerState: URL { usageDirectory.appendingPathComponent("scanner-state.json") }
+    public static var usageSyncConfig: URL { usageDirectory.appendingPathComponent("sync-config.json") }
+    public static var usageDeviceID: URL { usageDirectory.appendingPathComponent("device-id") }
+    public static var localActivityJournal: URL { usageDirectory.appendingPathComponent("local-activity.jsonl") }
 
     public static func prepare() {
         try? FileManager.default.createDirectory(at: applicationSupport, withIntermediateDirectories: true)

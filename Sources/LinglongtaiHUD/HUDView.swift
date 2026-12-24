@@ -336,7 +336,14 @@ private struct HUDExpandedContent: View {
 
             HUDSectionDivider()
 
-            TodayUsageBar(usage: store.todayAgentUsage, showsDuration: !store.demoPreviewActive)
+            TodayUsageBar(
+                usage: store.todayAgentUsage,
+                showsDuration: !store.demoPreviewActive,
+                onOpenDashboard: {
+                    if store.presentation == .heavy { store.toggleExpanded() }
+                    IslandAppActions.showUsageDashboard()
+                }
+            )
             HUDSectionDivider()
 
             HStack(spacing: 0) {
@@ -482,6 +489,13 @@ private struct HUDExpandedContent: View {
                             .background(state.tint.opacity(0.14), in: Capsule())
                         Text(task.updatedAt, style: .time).monospacedDigit()
                             .font(HUDTypography.caption).foregroundStyle(.secondary)
+                        if let modelBadge = detailModelBadge(for: task) {
+                            Text("· \(modelBadge)")
+                                .font(HUDTypography.caption)
+                                .foregroundStyle(.white.opacity(0.42))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
                         Spacer(minLength: 0)
                         if state == .failed {
                             Button {
@@ -686,6 +700,12 @@ private struct HUDExpandedContent: View {
         .padding(.vertical, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(tint.opacity(tint == .white ? 0.05 : 0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    private func detailModelBadge(for task: AgentTask) -> String? {
+        let trimmed = task.model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != task.profile.defaultModel else { return nil }
+        return ModelDisplayCatalog.describe(trimmed).displayName
     }
 
     private func hasDetailActions(for task: AgentTask) -> Bool {

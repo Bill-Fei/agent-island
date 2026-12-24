@@ -1,0 +1,558 @@
+import AppKit
+import Combine
+import Foundation
+import LinglongtaiShared
+
+/// Coordinates incremental local telemetry scans, multi-day ledger persistence,
+/// and opt-in private GitHub synchronization off the main thread.
+@MainActor
+final class UsageDashboardStore: ObservableObject {
+    static let shared = UsageDashboardStore()
+
+    @Published private(set) var dailyRecords: [DailyUsageRecord] = []
+    @Published private(set) var isScanning = false
+    @Published private(set) var lastScannedAt: Date?
+    @Published private(set) var deduplicatedCount = 0
+    @Published private(set) var scannedFileCount = 0
+
+    @Published var syncConfig: GitHubSyncConfig
+    @Published private(set) var isSyncing = false
+    @Published private(set) var isVerifyingRepo = false
+    @Published private(set) var syncStatusMessage: String?
+    @Published private(set) var ghDetectedLogin: String?
+    @Published private(set) var hasStoredPAT = false
+    @Published private(set) var repoVerificationMessage: String?
+    @Published private(set) var repoVerificationIsError = false
+    @Published private(set) var pendingPublicRepoConfirmation: String?
+
+    private let ledgerStore: DailyUsageLedgerStore
+    private let syncClient = GitHubUsageSyncClient()
+    private var scanner: ModelTokenUsageScanner
+    private var refreshTimer: Timer?
+    private var refreshGeneration: UInt64 = 0
+    private var syncGeneration: UInt64 = 0
+    private var verifyGeneration: UInt64 = 0
+    private var lastAutoSyncAttempt = Date.distantPast
+    private var hasCompletedBackfill = false
+    private let isQAEmpty: Bool
+    private let isQADemo: Bool
+    private let isSelfTest: Bool
+
+    private init() {
+        let args = ProcessInfo.processInfo.arguments
+        isQAEmpty = args.contains("--qa-empty")
+        isQADemo = args.contains("--qa-demo")
+        isSelfTest = args.contains("--self-test")
+        ledgerStore = DailyUsageLedgerStore(baseDirectory: LinglongtaiPaths.usageDirectory)
+        scanner = ModelTokenUsageScanner(
+            roots: .default,
+            lookbackDays: 35,
+            stateURL: LinglongtaiPaths.usageScannerState
+        )
+        syncConfig = isQAEmpty || isQADemo ? .default : GitHubSyncConfig.load(from: LinglongtaiPaths.usageSyncConfig)
+
+        guard !isSelfTest else { return }
+
+        if isQAEmpty {
+            dailyRecords = []
+            return
+        }
+        if isQADemo {
+            dailyRecords = Self.makeDemoRecords()
+            lastScannedAt = Date()
+            return
+        }
+
+        // Hydrate immediately from persisted local daily JSONs for instant startup.
+        dailyRecords = ledgerStore.loadAllDailyRecords()
+        hasStoredPAT = GitHubKeychainStore.readToken() != nil
+        detectGHLoginAsync()
+        // Fast Phase 1 (recent 7 days) gives sub-second startup; Phase 2 fills 35d history gently.
+        refreshNow(windowDays: 7, scheduleBackfill: true)
+
+        refreshTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.refreshNow(windowDays: 7) }
+        }
+    }
+
+    deinit {
+        refreshTimer?.invalidate()
+    }
+
+    // MARK: - Computed Today Convenience
+
+    var todayKey: String {
+        DailyUsageAggregator.dayKey(for: Date())
+    }
+
+    var todayRecord: DailyUsageRecord? {
+        dailyRecords.first { $0.date == todayKey }
+    }
+
+    var todayTokens: TokenCounts {
+        todayRecord?.tokens.counts ?? .zero
+    }
+
+    var todayWorkSeconds: Int {
+        todayRecord?.workDuration.totalSeconds ?? 0
+    }
+
+    var todayHookSeconds: Int {
+        todayRecord?.workDuration.hookConfirmedSeconds ?? 0
+    }
+
+    var todayLocalSeconds: Int {
+        todayRecord?.workDuration.localObservedSeconds ?? 0
+    }
+
+    var todayWorkIncomplete: Bool {
+        todayRecord?.workDuration.incomplete ?? false
+    }
+
+    var isDemoMode: Bool { isQADemo }
+
+    var localDirectoryURL: URL { ledgerStore.baseDirectory }
+
+    // MARK: - Live Polled Activity Capture
+
+    func recordLocalPolledEvent(_ event: AgentEvent) {
+        guard !isQAEmpty, !isQADemo, !isSelfTest,
+              let id = event.id, let status = event.status,
+              let rawAgent = event.agent, let date = event.createdAt else { return }
+        let kind = AgentKind.resolve(rawAgent)
+        guard kind.isPolledLocally else { return }
+        let entry = LocalActivityEvent(agent: kind, taskID: id, status: status, timestamp: date)
+        let store = ledgerStore
+        Task.detached(priority: .utility) {
+            store.appendLocalActivity(entry)
+        }
+    }
+
+    // MARK: - Incremental Local Scan & Persistence
+
+    func refreshNow(forceSyncCheck: Bool = false, windowDays: Int? = nil, scheduleBackfill: Bool = false) {
+        guard !isQAEmpty, !isQADemo, !isSelfTest, !isScanning else { return }
+        isScanning = true
+        refreshGeneration &+= 1
+        let generation = refreshGeneration
+        let currentScanner = scanner
+        let store = ledgerStore
+        let eventsURL = LinglongtaiPaths.events
+        let now = Date()
+
+        Task {
+            let outcome = await Task.detached(priority: .utility) {
+                () -> (ModelTokenUsageScanner, [DailyUsageRecord], [String], Int, Int) in
+                var sc = currentScanner
+                let scanResult = sc.scan(now: now, windowDays: windowDays)
+                let hookEvents = Self.readAllHookEvents(at: eventsURL)
+                let cutoff = Calendar.autoupdatingCurrent.date(byAdding: .day, value: -90, to: now)
+                    ?? now.addingTimeInterval(-90 * 86_400)
+                let localEvents = store.readLocalActivities(since: cutoff)
+                let deviceId = store.anonymousDeviceID()
+
+                let freshByDay = DailyUsageAggregator.buildDailyRecords(
+                    tokenRecords: scanResult.records,
+                    hookEvents: hookEvents,
+                    localSpans: scanResult.localSpans,
+                    localTurnDates: scanResult.localTurnDates,
+                    localActivityEvents: localEvents,
+                    deviceId: deviceId,
+                    now: now
+                )
+                let changedDates = (try? store.saveMerged(freshByDay, now: now)) ?? []
+                let allRecords = store.loadAllDailyRecords()
+                return (sc, allRecords, changedDates, scanResult.scannedFileCount, scanResult.deduplicatedCount)
+            }.value
+
+            guard self.refreshGeneration == generation else { return }
+            self.scanner = outcome.0
+            self.dailyRecords = outcome.1
+            self.scannedFileCount = outcome.3
+            self.deduplicatedCount = outcome.4
+            self.lastScannedAt = Date()
+            self.isScanning = false
+
+            if windowDays == nil { self.hasCompletedBackfill = true }
+
+            if !outcome.2.isEmpty && self.syncConfig.enabled {
+                let mergedPending = Set(self.syncConfig.pendingDates).union(outcome.2).sorted()
+                if mergedPending != self.syncConfig.pendingDates {
+                    self.syncConfig.pendingDates = mergedPending
+                    try? self.syncConfig.save(to: LinglongtaiPaths.usageSyncConfig)
+                }
+            }
+            if forceSyncCheck || self.shouldAutoSync(now: Date()) {
+                self.syncToGitHubNow()
+            }
+            if scheduleBackfill && !self.hasCompletedBackfill {
+                self.refreshNow(windowDays: nil, scheduleBackfill: false)
+            }
+        }
+    }
+
+    private func shouldAutoSync(now: Date) -> Bool {
+        guard syncConfig.enabled, syncConfig.autoSyncEnabled, !isSyncing,
+              GitHubSyncConfig.isValidRepository(syncConfig.repository) else { return false }
+        let interval = TimeInterval(syncConfig.autoSyncIntervalMinutes * 60)
+        if let last = syncConfig.lastSyncedAt, now.timeIntervalSince(last) < interval {
+            return false
+        }
+        guard now.timeIntervalSince(lastAutoSyncAttempt) >= 120 else { return false }
+        return !dailyRecords.isEmpty
+    }
+
+    // MARK: - GitHub Sync Configuration & Execution
+
+    func updateSyncConfig(_ mutate: (inout GitHubSyncConfig) -> Void) {
+        mutate(&syncConfig)
+        if !syncConfig.enabled {
+            // Cancel any in-flight sync display immediately when switched off.
+            syncGeneration &+= 1
+            isSyncing = false
+        }
+        guard !isQAEmpty, !isQADemo else { return }
+        try? syncConfig.save(to: LinglongtaiPaths.usageSyncConfig)
+    }
+
+    func savePAT(_ rawToken: String) {
+        let ok = GitHubKeychainStore.saveToken(rawToken)
+        hasStoredPAT = ok && GitHubKeychainStore.readToken() != nil
+        if ok {
+            syncStatusMessage = hasStoredPAT ? L("令牌已安全存入系统钥匙串") : L("已从钥匙串清除令牌")
+        } else {
+            syncStatusMessage = L("写入系统钥匙串失败")
+        }
+    }
+
+    func clearPAT() {
+        _ = GitHubKeychainStore.deleteToken()
+        hasStoredPAT = false
+        syncStatusMessage = L("已从钥匙串清除令牌")
+    }
+
+    func detectGHLoginAsync() {
+        Task.detached(priority: .utility) {
+            let login = GitHubCLIDetector.authenticatedLogin()
+            await MainActor.run {
+                self.ghDetectedLogin = login
+            }
+        }
+    }
+
+    func verifyRepository() {
+        let repo = syncConfig.repository.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard GitHubSyncConfig.isValidRepository(repo) else {
+            repoVerificationIsError = true
+            repoVerificationMessage = L("仓库格式无效，请填写 用户名/仓库名")
+            return
+        }
+        isVerifyingRepo = true
+        repoVerificationMessage = nil
+        pendingPublicRepoConfirmation = nil
+        verifyGeneration &+= 1
+        let gen = verifyGeneration
+        let mode = syncConfig.authMode
+        let client = syncClient
+
+        Task {
+            let result: Result<GitHubRepoMetadata, Error> = await Task.detached(priority: .userInitiated) {
+                guard let token = client.resolveToken(for: mode), !token.isEmpty else {
+                    return .failure(GitHubSyncError.missingCredentials)
+                }
+                do {
+                    return .success(try await client.verifyRepository(repo, token: token))
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+
+            guard self.verifyGeneration == gen else { return }
+            self.isVerifyingRepo = false
+            switch result {
+            case .success(let meta):
+                self.updateSyncConfig { cfg in
+                    cfg.repository = meta.fullName
+                    if cfg.branch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        cfg.branch = meta.defaultBranch
+                    }
+                }
+                if !meta.isPrivate {
+                    self.pendingPublicRepoConfirmation = meta.fullName
+                    self.repoVerificationIsError = true
+                    self.repoVerificationMessage = LF("注意：%@ 是公开仓库；若确认使用请在下方勾选允许公开仓。", meta.fullName)
+                } else if !meta.canPush {
+                    self.repoVerificationIsError = true
+                    self.repoVerificationMessage = L("当前凭据没有该仓库的写入权限")
+                } else {
+                    self.repoVerificationIsError = false
+                    self.repoVerificationMessage = LF("验证通过：私有仓库 %@（分支 %@）可正常写入", meta.fullName, meta.defaultBranch)
+                }
+            case .failure(let error):
+                self.repoVerificationIsError = true
+                self.repoVerificationMessage = L(error.localizedDescription)
+            }
+        }
+    }
+
+    func createPrivateRepository(named rawName: String) {
+        let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else {
+            repoVerificationIsError = true
+            repoVerificationMessage = L("请填写要创建的私有仓库名称")
+            return
+        }
+        isVerifyingRepo = true
+        repoVerificationMessage = nil
+        verifyGeneration &+= 1
+        let gen = verifyGeneration
+        let mode = syncConfig.authMode
+        let client = syncClient
+
+        Task {
+            let result: Result<GitHubRepoMetadata, Error> = await Task.detached(priority: .userInitiated) {
+                guard let token = client.resolveToken(for: mode), !token.isEmpty else {
+                    return .failure(GitHubSyncError.missingCredentials)
+                }
+                do {
+                    return .success(try await client.createPrivateRepository(name: name, token: token))
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+
+            guard self.verifyGeneration == gen else { return }
+            self.isVerifyingRepo = false
+            switch result {
+            case .success(let meta):
+                self.pendingPublicRepoConfirmation = nil
+                self.updateSyncConfig { cfg in
+                    cfg.enabled = true
+                    cfg.repository = meta.fullName
+                    cfg.branch = meta.defaultBranch
+                    cfg.allowPublicRepository = false
+                }
+                self.repoVerificationIsError = false
+                self.repoVerificationMessage = LF("已创建私有仓库 %@ 并自动绑定", meta.fullName)
+            case .failure(let error):
+                self.repoVerificationIsError = true
+                self.repoVerificationMessage = L(error.localizedDescription)
+            }
+        }
+    }
+
+    func syncToGitHubNow() {
+        guard !isSyncing else { return }
+        guard !isQAEmpty, !isQADemo else {
+            syncStatusMessage = L("演示/空白预览模式下不会连接 GitHub")
+            return
+        }
+        guard syncConfig.enabled else {
+            syncStatusMessage = L("请先开启 GitHub 同步")
+            return
+        }
+        isSyncing = true
+        syncStatusMessage = L("正在同步脱敏统计…")
+        lastAutoSyncAttempt = Date()
+        syncGeneration &+= 1
+        let gen = syncGeneration
+        let snapshotConfig = syncConfig
+        let records = Array(dailyRecords.prefix(90))
+        let client = syncClient
+
+        Task {
+            let outcome: Result<(GitHubSyncConfig, GitHubSyncReport), Error> = await Task.detached(priority: .userInitiated) {
+                guard let token = client.resolveToken(for: snapshotConfig.authMode), !token.isEmpty else {
+                    return .failure(GitHubSyncError.missingCredentials)
+                }
+                do {
+                    return .success(try await client.syncRecords(records, config: snapshotConfig, token: token, now: Date()))
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+
+            guard self.syncGeneration == gen else { return }
+            self.isSyncing = false
+            switch outcome {
+            case .success(let (updated, report)):
+                self.syncConfig = updated
+                try? updated.save(to: LinglongtaiPaths.usageSyncConfig)
+                if !report.failedDates.isEmpty {
+                    self.syncStatusMessage = L(report.errorMessage ?? "部分记录同步失败，已保留本地待重试")
+                } else if !report.uploadedDates.isEmpty {
+                    self.syncStatusMessage = LF("已同步 %lld 天记录到私有仓库", report.uploadedDates.count)
+                } else {
+                    self.syncStatusMessage = L("远端已是最新，无需重复上传")
+                }
+            case .failure(let error):
+                if case GitHubSyncError.publicRepositoryBlocked(let repo) = error {
+                    self.pendingPublicRepoConfirmation = repo
+                }
+                self.syncConfig.lastError = error.localizedDescription
+                try? self.syncConfig.save(to: LinglongtaiPaths.usageSyncConfig)
+                self.syncStatusMessage = L(error.localizedDescription)
+            }
+        }
+    }
+
+    func previewSanitizedJSON(for dateKey: String? = nil) -> String {
+        let target: DailyUsageRecord
+        if let dateKey, let match = dailyRecords.first(where: { $0.date == dateKey }) {
+            target = match
+        } else if let latest = dailyRecords.first {
+            target = latest
+        } else {
+            target = DailyUsageRecord(
+                date: todayKey,
+                timezone: Calendar.autoupdatingCurrent.timeZone.identifier,
+                deviceId: isQAEmpty || isQADemo ? "mac-demo01" : ledgerStore.anonymousDeviceID()
+            )
+        }
+        guard let data = try? DailyUsageLedgerStore.encodeSanitized(target),
+              let text = String(data: data, encoding: .utf8) else {
+            return "{}"
+        }
+        return text
+    }
+
+    func openLocalUsageFolder() {
+        try? ledgerStore.prepare()
+        NSWorkspace.shared.open(ledgerStore.baseDirectory)
+    }
+
+    // MARK: - Helpers
+
+    nonisolated private static func readAllHookEvents(at url: URL) -> [AgentEvent] {
+        guard FileManager.default.fileExists(atPath: url.path) else { return [] }
+        var events: [AgentEvent] = []
+        var offset: UInt64 = 0
+        for _ in 0..<256 {
+            guard let batch = try? EventJournal.read(at: url, offset: offset, lineLimit: 2048) else { break }
+            if batch.end == batch.start { break }
+            offset = batch.end
+            events.append(contentsOf: batch.events)
+            if batch.blockedByOversizedLine { break }
+        }
+        return events
+    }
+
+    private static func makeDemoRecords() -> [DailyUsageRecord] {
+        let cal = Calendar.autoupdatingCurrent
+        let today = Date()
+        let tz = cal.timeZone.identifier
+        var result: [DailyUsageRecord] = []
+        let specs: [(Int, Int, Int, Int64, Int64, Int64)] = [
+            // (daysAgo, hookSec, localSec, claudeTokens, gptTokens, geminiTokens)
+            (0, 5400, 3100, 7_420_000, 3_680_000, 2_540_000),
+            (1, 7800, 2600, 9_800_000, 4_120_000, 3_150_000),
+            (2, 4200, 1900, 5_100_000, 2_890_000, 1_420_000),
+            (3, 6300, 3400, 6_450_000, 5_210_000, 2_980_000),
+            (4, 3100, 1400, 3_200_000, 1_650_000, 980_000),
+            (5, 8400, 4100, 11_200_000, 4_850_000, 3_640_000),
+            (6, 4800, 2100, 4_950_000, 2_140_000, 1_860_000)
+        ]
+        for (offset, hookSec, localSec, cTok, gTok, gemTok) in specs {
+            guard let day = cal.date(byAdding: .day, value: -offset, to: today) else { continue }
+            let key = DailyUsageAggregator.dayKey(for: day, calendar: cal)
+            let models: [DailyModelTokenUsage] = [
+                DailyModelTokenUsage(
+                    model: "claude-opus-5-6",
+                    displayName: "Claude Opus 5.6",
+                    family: ModelFamily.claude.rawValue,
+                    attribution: UsageAttribution.claude.rawValue,
+                    input: cTok / 14,
+                    output: cTok / 28,
+                    cacheRead: cTok * 11 / 14,
+                    cacheWrite: cTok / 14,
+                    requests: max(12, Int(cTok / 120_000))
+                ),
+                DailyModelTokenUsage(
+                    model: "gpt-6.3-astra",
+                    displayName: "GPT-6.3 Astra",
+                    family: ModelFamily.gpt.rawValue,
+                    attribution: UsageAttribution.codex.rawValue,
+                    input: gTok / 8,
+                    output: gTok / 16,
+                    cacheRead: gTok * 13 / 16,
+                    cacheWrite: 0,
+                    requests: max(8, Int(gTok / 110_000))
+                ),
+                DailyModelTokenUsage(
+                    model: "gemini-4-neon-xhigh",
+                    displayName: "Gemini 4 Neon (XHigh)",
+                    family: ModelFamily.gemini.rawValue,
+                    attribution: UsageAttribution.antigravity.rawValue,
+                    input: gemTok / 6,
+                    output: gemTok / 18,
+                    cacheRead: gemTok * 7 / 9,
+                    cacheWrite: 0,
+                    requests: max(6, Int(gemTok / 140_000))
+                ),
+                DailyModelTokenUsage(
+                    model: "deepseek-flash",
+                    displayName: "DeepSeek Flash",
+                    family: ModelFamily.deepseek.rawValue,
+                    attribution: UsageAttribution.magpieRouter.rawValue,
+                    input: 180_000,
+                    output: 64_000,
+                    cacheRead: 210_000,
+                    cacheWrite: 0,
+                    requests: 19
+                )
+            ]
+            let totalIn = models.reduce(Int64(0)) { $0 + $1.input }
+            let totalOut = models.reduce(Int64(0)) { $0 + $1.output }
+            let totalCR = models.reduce(Int64(0)) { $0 + $1.cacheRead }
+            let totalCW = models.reduce(Int64(0)) { $0 + $1.cacheWrite }
+            let hourly: [DailyHourlyUsage] = [9, 10, 11, 14, 15, 16, 17, 20, 21].enumerated().map { idx, h in
+                let weight = [0.09, 0.16, 0.14, 0.12, 0.18, 0.11, 0.08, 0.07, 0.05][idx]
+                let dayTotal = totalIn + totalOut + totalCR + totalCW
+                return DailyHourlyUsage(
+                    hour: h,
+                    tokens: Int64(Double(dayTotal) * weight),
+                    workSeconds: Int(Double(hookSec + localSec / 2) * weight),
+                    requests: max(2, Int(Double(models.reduce(0) { $0 + $1.requests }) * weight))
+                )
+            }
+            let totalSec = max(hookSec, Int(Double(hookSec + localSec) * 0.82))
+            result.append(DailyUsageRecord(
+                date: key,
+                timezone: tz,
+                deviceId: "mac-demo01",
+                updatedAt: day,
+                workDuration: DailyWorkDurationSummary(
+                    totalSeconds: totalSec,
+                    hookConfirmedSeconds: hookSec,
+                    localObservedSeconds: localSec,
+                    incomplete: false,
+                    byAgent: [
+                        AgentKind.claude.rawValue: hookSec * 6 / 10,
+                        AgentKind.codex.rawValue: hookSec * 4 / 10,
+                        AgentKind.antigravity.rawValue: localSec * 7 / 10,
+                        AgentKind.doubao.rawValue: localSec * 3 / 10
+                    ]
+                ),
+                turns: DailyTurnSummary(
+                    total: 38 - offset * 2,
+                    byAgent: [
+                        AgentKind.claude.rawValue: 15,
+                        AgentKind.codex.rawValue: 10,
+                        AgentKind.antigravity.rawValue: 9,
+                        AgentKind.doubao.rawValue: 4
+                    ]
+                ),
+                tokens: DailyTokenSummary(
+                    input: totalIn,
+                    output: totalOut,
+                    cacheRead: totalCR,
+                    cacheWrite: totalCW,
+                    byModel: models,
+                    byHour: hourly,
+                    agentsWithoutTokenTelemetry: [AgentKind.doubao.rawValue, AgentKind.grokBot.rawValue]
+                )
+            ))
+        }
+        return result
+    }
+}

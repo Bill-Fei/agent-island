@@ -166,6 +166,9 @@ final class HUDController: NSObject {
                 self.store.endContextMenu(pointerInside: self.surface.contains(point))
             }
             let menu = NSMenu(title: L("灵动岛"))
+            let usage = NSMenuItem(title: L("AI 用量复盘…"), action: #selector(self.openUsageDashboard), keyEquivalent: "")
+            usage.target = self
+            menu.addItem(usage)
             let settings = NSMenuItem(title: L("设置…"), action: #selector(self.openSettings), keyEquivalent: "")
             settings.target = self
             menu.addItem(settings)
@@ -224,6 +227,7 @@ final class HUDController: NSObject {
         if wanted { approvalHotKey?.register() } else { approvalHotKey?.unregister() }
     }
 
+    @objc private func openUsageDashboard() { IslandAppActions.showUsageDashboard() }
     @objc private func openSettings() { IslandAppActions.showSettings() }
     @objc private func exitIsland() { IslandAppActions.quit() }
 
@@ -292,14 +296,15 @@ final class HUDController: NSObject {
 }
 
 @MainActor
-private enum IslandAppActions {
+enum IslandAppActions {
     private static var settingsWindow: NSWindow?
+    private static var usageWindow: NSWindow?
 
     /// Our own window, not SwiftUI's `showSettingsWindow:` hook: that private action
     /// silently did nothing for this menu-bar-only app (seen on the English build).
     static func showSettings() {
         if settingsWindow == nil {
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 720, height: 620),
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 720, height: 660),
                                   styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
             window.title = L("Agent 灵动岛设置")
             window.contentView = NSHostingView(rootView: AppSettingsView(store: TaskStore.shared))
@@ -309,6 +314,24 @@ private enum IslandAppActions {
         }
         NSApp.activate(ignoringOtherApps: true)
         settingsWindow?.makeKeyAndOrderFront(nil)
+    }
+
+    static func showUsageDashboard() {
+        if usageWindow == nil {
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 700),
+                                  styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+            window.title = L("Agent 灵动岛 · AI 用量复盘")
+            window.titlebarAppearsTransparent = true
+            window.backgroundColor = NSColor(red: 0.055, green: 0.058, blue: 0.066, alpha: 1)
+            window.appearance = NSAppearance(named: .darkAqua)
+            window.contentView = NSHostingView(rootView: UsageDashboardView(store: UsageDashboardStore.shared))
+            window.isReleasedWhenClosed = false
+            window.center()
+            usageWindow = window
+        }
+        UsageDashboardStore.shared.refreshNow()
+        NSApp.activate(ignoringOtherApps: true)
+        usageWindow?.makeKeyAndOrderFront(nil)
     }
 
     static func quit() { NSApp.terminate(nil) }
@@ -333,10 +356,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSApp.terminate(nil)
             return
         }
+        if let snapIndex = ProcessInfo.processInfo.arguments.firstIndex(of: "--qa-snapshot-dir"),
+           ProcessInfo.processInfo.arguments.indices.contains(snapIndex + 1) {
+            let outDir = URL(fileURLWithPath: ProcessInfo.processInfo.arguments[snapIndex + 1], isDirectory: true)
+            QASnapshotRenderer.captureAll(to: outDir)
+            return
+        }
         hudController = HUDController()
         hudController?.show()
         configureStatusItem()
+        _ = UsageDashboardStore.shared
         let args = ProcessInfo.processInfo.arguments
+        if args.contains("--open-usage-dashboard") {
+            IslandAppActions.showUsageDashboard()
+        }
         if !args.contains("--qa-empty") && !args.contains("--qa-demo") && !args.contains("--data-dir") {
             let bundled = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/linglongtaictl")
             Task {
@@ -381,6 +414,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let details = NSMenuItem(title: L("查看任务"), action: #selector(showTasks), keyEquivalent: "")
         details.target = self
         menu.addItem(details)
+        let usage = NSMenuItem(title: L("AI 用量复盘…"), action: #selector(showUsageDashboard), keyEquivalent: "u")
+        usage.target = self
+        menu.addItem(usage)
         let toggle = NSMenuItem(title: L("显示 / 隐藏 Agent 灵动岛"), action: #selector(toggleHUD), keyEquivalent: "")
         toggle.target = self
         menu.addItem(toggle)
@@ -401,6 +437,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func showTasks() {
         hudController?.showDetails()
+    }
+
+    @objc private func showUsageDashboard() {
+        IslandAppActions.showUsageDashboard()
     }
 
     @objc private func showSettings() {

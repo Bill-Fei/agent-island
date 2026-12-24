@@ -17,6 +17,7 @@ struct AppSettingsView: View {
                     sizingSection
                     agentsSection
                     dataSection
+                    usageSyncSection
                     footer
                 }
                 .padding(30)
@@ -219,6 +220,17 @@ struct AppSettingsView: View {
     private var dataSection: some View {
         SettingsCard(title: "本地记录", subtitle: "记录只保存在这台 Mac 上。") {
             HStack {
+                Text("按天留存 AI 工作时间、活跃轮次与各模型 Token 消耗。")
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
+                Spacer()
+                Button("打开 AI 用量复盘…") {
+                    IslandAppActions.showUsageDashboard()
+                }
+                .buttonStyle(.bordered)
+                .fixedSize()
+            }
+            Divider()
+            HStack {
                 Text("清空显示不会停止任务或删除原应用会话。")
                     .font(.system(size: 11)).foregroundStyle(.secondary)
                 Spacer()
@@ -232,6 +244,15 @@ struct AppSettingsView: View {
                 }
                 .buttonStyle(.bordered)
             }
+        }
+    }
+
+    private var usageSyncSection: some View {
+        SettingsCard(
+            title: "每日记录与 GitHub 同步",
+            subtitle: "默认仅存本机；可按需同步纯数字统计到你的 GitHub 私有仓库。"
+        ) {
+            GitHubSyncSettingsView(store: UsageDashboardStore.shared)
         }
     }
 

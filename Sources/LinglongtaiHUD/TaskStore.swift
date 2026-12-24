@@ -1436,7 +1436,10 @@ final class TaskStore: ObservableObject {
             self.doubaoPollInFlight = false
             guard !result.3.isEmpty else { return }
             var didChange = false
-            for event in result.3 { didChange = self.apply(event, observedOngoing: true) || didChange }
+            for event in result.3 {
+                didChange = self.apply(event, observedOngoing: true) || didChange
+                UsageDashboardStore.shared.recordLocalPolledEvent(event)
+            }
             if didChange {
                 self.saveTasksInBackground()
                 self.refreshPresentation()

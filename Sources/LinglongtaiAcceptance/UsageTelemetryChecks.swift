@@ -1,0 +1,260 @@
+import Foundation
+import LinglongtaiShared
+
+private final class MockGitHubTransport: GitHubHTTPTransport, @unchecked Sendable {
+    var handler: (URLRequest) throws -> (Data, Int)
+    var requests: [URLRequest] = []
+
+    init(handler: @escaping (URLRequest) throws -> (Data, Int)) {
+        self.handler = handler
+    }
+
+    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        requests.append(request)
+        let (data, status) = try handler(request)
+        let url = request.url ?? URL(string: "https://api.github.com")!
+        let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!
+        return (data, response)
+    }
+}
+
+func runUsageTelemetryChecks(check: (String, Bool) -> Void) {
+    // 1. TokenCounts arithmetic & compact formatting
+    let counts = TokenCounts(input: 120_000, output: 30_000, cacheRead: 1_500_000, cacheWrite: 50_000)
+    check("usage: token counts clamp negatives and compute fresh/total",
+          counts.freshTotal == 150_000 && counts.total == 1_700_000 &&
+          TokenCounts(input: -5, output: -1, cacheRead: -9, cacheWrite: -2).total == 0)
+    check("usage: compact token formatter formats K/M/B cleanly",
+          TokenFormatter.compact(0) == "0" &&
+          TokenFormatter.compact(842) == "842" &&
+          TokenFormatter.compact(12_400) == "12.4K" &&
+          TokenFormatter.compact(1_850_000) == "1.9M")
+
+    // 2. Model display normalization
+    check("usage: model catalog normalizes Claude, GPT, Gemini, DeepSeek and strips provider prefix",
+          ModelDisplayCatalog.describe("claude-opus-5-6").displayName == "Claude Opus 5.6" &&
+          ModelDisplayCatalog.describe("apinebula/claude-sonnet-5-6").displayName == "Claude Sonnet 5.6" &&
+          ModelDisplayCatalog.describe("claude-opus-5-5-medium").displayName == "Claude Opus 5.5 (Medium)" &&
+          ModelDisplayCatalog.describe("gpt-6.3-astra").displayName == "GPT-6.3 Astra" &&
+          ModelDisplayCatalog.describe("gemini-4-neon-xhigh").displayName == "Gemini 4 Neon (XHigh)" &&
+          ModelDisplayCatalog.describe("deepseek-flash").displayName == "DeepSeek Flash")
+
+    // 3. Claude Code parser deduplicates streaming chunks by message.id
+    let claudeJSONL = """
+    {"type":"assistant","timestamp":"2026-12-24T01:00:00.000Z","message":{"id":"msg_01DUP","model":"claude-opus-5-6","usage":{"input_tokens":10,"output_tokens":50,"cache_read_input_tokens":1000,"cache_creation_input_tokens":200}}}
+    {"type":"assistant","timestamp":"2026-12-24T01:00:02.000Z","message":{"id":"msg_01DUP","model":"claude-opus-5-6","usage":{"input_tokens":10,"output_tokens":420,"cache_read_input_tokens":1000,"cache_creation_input_tokens":200}}}
+    {"type":"assistant","timestamp":"2026-12-24T01:00:05.000Z","message":{"id":"msg_01ONLY","model":"claude-sonnet-5-6","usage":{"input_tokens":500,"output_tokens":300,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}
+    {"corrupted json line
+    """
+    let claudeRecs = ModelTokenUsageScanner.parseClaudeData(Data(claudeJSONL.utf8))
+    let dupRec = claudeRecs.first { $0.dedupeKey == "resp:msg_01DUP" }
+    check("usage: Claude streaming chunks deduplicate keeping final max token counts",
+          claudeRecs.count == 2 && dupRec?.tokens.output == 420 && dupRec?.tokens.total == 1630)
+
+    // 4. Codex parser ignores repeated unchanged total_token_usage and subtracts cached from input
+    let codexJSONL = """
+    {"type":"turn_context","timestamp":"2026-12-24T02:00:00.000Z","payload":{"model":"gpt-6.3-astra"}}
+    {"ordinal":1,"type":"event_msg","timestamp":"2026-12-24T02:00:10.000Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":40000,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":20,"total_tokens":40020}}}}
+    {"ordinal":2,"type":"event_msg","timestamp":"2026-12-24T02:00:20.000Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":40000,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":20,"total_tokens":40020}}}}
+    {"ordinal":3,"type":"event_msg","timestamp":"2026-12-24T02:01:00.000Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":81000,"cached_input_tokens":40000,"cache_write_input_tokens":0,"output_tokens":120,"total_tokens":81120}}}}
+    """
+    let codexRecs = ModelTokenUsageScanner.parseCodexData(Data(codexJSONL.utf8))
+    check("usage: Codex ignores duplicate total snapshots and computes disjoint uncached/cached input",
+          codexRecs.count == 2 &&
+          codexRecs[0].tokens == TokenCounts(input: 40000, output: 20, cacheRead: 0, cacheWrite: 0) &&
+          codexRecs[1].tokens == TokenCounts(input: 1000, output: 100, cacheRead: 40000, cacheWrite: 0) &&
+          codexRecs[1].modelID == "gpt-6.3-astra")
+
+    // 5. Magpie parser + exact cross-source deduplication against Claude Code
+    let magpieJSONL = """
+    {"route_id":1,"t":"2026-12-24T01:00:02.100Z","agent":"claude","model":"claude-opus-5-6","served":"gpt-6.3-astra","in":10,"out":420,"cache_read":1000,"cache_write":200,"ms":4200,"status":200,"response_id":"msg_01DUP"}
+    {"route_id":2,"t":"2026-12-24T03:00:00.000Z","agent":"node","model":"gpt-image-2.6","served":null,"in":198,"out":765,"cache_read":0,"cache_write":0,"ms":12000,"status":200,"response_id":"chatcmpl_node1"}
+    {"route_id":3,"t":"2026-12-24T02:01:02.000Z","agent":"codex","model":"gpt-6.3-astra","served":"gpt-6.3-astra","in":1000,"out":100,"cache_read":40000,"cache_write":0,"ms":3000,"status":200,"response_id":"resp_codex1"}
+    """
+    let magpieRecs = ModelTokenUsageScanner.parseMagpieData(Data(magpieJSONL.utf8))
+    check("usage: Magpie handles null served fallback and attributes node to magpie-router",
+          magpieRecs.count == 3 &&
+          magpieRecs[1].modelID == "gpt-image-2.6" &&
+          magpieRecs[1].attribution == .magpieRouter)
+
+    let (merged, removed) = ModelTokenUsageScanner.deduplicate(claudeRecs + codexRecs + magpieRecs)
+    let winningDup = merged.first { $0.dedupeKey == "resp:msg_01DUP" }
+    check("usage: cross-source dedup removes Claude+Magpie overlap and preserves Magpie served model",
+          winningDup?.source == .magpie && winningDup?.modelID == "gpt-6.3-astra" &&
+          removed == 2 && merged.count == 5)
+
+    // 6. Antigravity transcript parser extracts tokens, turns and bounded local spans
+    let agyJSONL = """
+    {"step_index":0,"type":"USER_INPUT","created_at":"2026-12-24T04:00:00Z"}
+    {"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-24T04:00:10Z","model":"gemini-4-neon-xhigh","input_tokens":12000,"cache_read_tokens":0,"output_tokens":500}
+    {"step_index":2,"type":"PLANNER_RESPONSE","created_at":"2026-12-24T04:01:10Z","model":"gemini-4-neon-xhigh","input_tokens":1500,"cache_read_tokens":12500,"output_tokens":400}
+    """
+    let agyParsed = ModelTokenUsageScanner.parseAntigravityData(Data(agyJSONL.utf8))
+    check("usage: Antigravity parser extracts tokens, user turn and active span",
+          agyParsed.0.count == 2 && agyParsed.2.count == 1 &&
+          agyParsed.1.count == 1 && Int(agyParsed.1[0].end.timeIntervalSince(agyParsed.1[0].start)) == 70)
+
+    // 7. Multi-day ledger: cross-midnight clipping, 6-agent union work duration, privacy guard & persistence
+    var utc = Calendar(identifier: .gregorian)
+    utc.timeZone = TimeZone(secondsFromGMT: 0)!
+    let day1End = AntigravityActivity.parseTimestamp("2026-12-23T23:59:30Z")!
+    let day2Start = AntigravityActivity.parseTimestamp("2026-12-24T00:00:30Z")!
+    let taskHook = UUID()
+    let hookEvents: [AgentEvent] = [
+        AgentEvent(type: "upsert", id: taskHook, agent: "Claude", status: .running, createdAt: day1End, sourceEvent: "UserPromptSubmit", sessionID: "s1"),
+        AgentEvent(type: "upsert", id: taskHook, agent: "Claude", status: .completed, createdAt: day2Start, sourceEvent: "Stop", sessionID: "s1")
+    ]
+    // Overlapping local Antigravity span on day 2 (00:00:10 -> 00:00:50) -> union with Hook (00:00:00 -> 00:00:30) = 50s!
+    let overlapSpan = ModelTokenUsageScanner.ObservedActivitySpan(
+        agent: .antigravity,
+        start: AntigravityActivity.parseTimestamp("2026-12-24T00:00:10Z")!,
+        end: AntigravityActivity.parseTimestamp("2026-12-24T00:00:50Z")!
+    )
+    let doubaoTask = UUID()
+    let localActs = [
+        LocalActivityEvent(agent: .doubao, taskID: doubaoTask, status: .running, timestamp: AntigravityActivity.parseTimestamp("2026-12-24T05:00:00Z")!),
+        LocalActivityEvent(agent: .doubao, taskID: doubaoTask, status: .completed, timestamp: AntigravityActivity.parseTimestamp("2026-12-24T05:01:00Z")!)
+    ]
+    let built = DailyUsageAggregator.buildDailyRecords(
+        tokenRecords: merged + agyParsed.0,
+        hookEvents: hookEvents,
+        localSpans: [overlapSpan],
+        localTurnDates: [],
+        localActivityEvents: localActs,
+        deviceId: "mac-a1b2c3",
+        now: AntigravityActivity.parseTimestamp("2026-12-24T06:00:00Z")!,
+        calendar: utc
+    )
+    let d1 = built["2026-12-23"]
+    let d2 = built["2026-12-24"]
+    check("usage: cross-midnight hook work clips accurately across consecutive local days",
+          d1?.workDuration.totalSeconds == 30 && d2?.workDuration.hookConfirmedSeconds == 30)
+    // Day 2: Hook [00:00:00, 00:00:30] (30s) U Antigravity [00:00:10, 00:00:50] (40s) = 50s + Doubao [05:00:00, 05:01:00] (60s) = 110s!
+    check("usage: parallel Hook + Local work counts union once and flags Doubao without token telemetry",
+          d2?.workDuration.totalSeconds == 110 &&
+          d2?.workDuration.localObservedSeconds == 100 &&
+          d2?.tokens.agentsWithoutTokenTelemetry.contains("doubao") == true)
+
+    // Privacy guard & atomic persistence
+    let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("island-usage-test-\(UUID().uuidString)", isDirectory: true)
+    let ledgerStore = DailyUsageLedgerStore(baseDirectory: tmpDir)
+    if let d2, let encoded = try? DailyUsageLedgerStore.encodeSanitized(d2) {
+        check("usage: privacy guard approves clean sanitized daily JSON",
+              DailyUsagePrivacyGuard.validate(jsonData: encoded))
+    } else {
+        check("usage: privacy guard approves clean sanitized daily JSON", false)
+    }
+    let taintedJSON = Data(#"{"schemaVersion":1,"date":"2026-12-24","title":"secret chat"}"#.utf8)
+    let nestedTaintedJSON = Data(#"{"schemaVersion":1,"date":"2026-12-24","tokens":{"prompt":"leak"}}"#.utf8)
+    check("usage: privacy guard blocks top-level and nested forbidden keys",
+          !DailyUsagePrivacyGuard.validate(jsonData: taintedJSON) &&
+          !DailyUsagePrivacyGuard.validate(jsonData: nestedTaintedJSON))
+
+    let changed = (try? ledgerStore.saveMerged(built)) ?? []
+    let reloaded = ledgerStore.loadAllDailyRecords()
+    check("usage: atomic ledger save and reload preserves multi-day records",
+          changed.count == 2 && reloaded.count == 2)
+    // Preserves history when a newer scan has lower numbers due to rotated logs
+    if let existingD2 = reloaded.first(where: { $0.date == "2026-12-24" }) {
+        let smaller = DailyUsageRecord(date: "2026-12-24", timezone: "UTC", deviceId: "mac-a1b2c3")
+        let preserved = DailyUsageAggregator.mergePreservingHistory(existing: existingD2, fresh: smaller)
+        check("usage: history merge retains high-water counts if client logs rotate",
+              preserved.tokens.total == existingD2.tokens.total &&
+              preserved.workDuration.totalSeconds == existingD2.workDuration.totalSeconds)
+    }
+    try? FileManager.default.removeItem(at: tmpDir)
+
+    // 8. GitHub sync safety, public-repo blocking, 409 retry, unchanged skip, offline queue
+    final class ResultBox: @unchecked Sendable {
+        var items: [(String, Bool)] = []
+        func record(_ name: String, _ ok: Bool) { items.append((name, ok)) }
+    }
+    let box = ResultBox()
+    let sem = DispatchSemaphore(value: 0)
+    Task {
+        guard let sampleDay = d2 else {
+            box.record("sync: sample day fixture exists", false)
+            sem.signal()
+            return
+        }
+        box.record("sync: remote path isolates per-device files to avoid multi-Mac conflicts",
+                   GitHubUsageSyncClient.remotePath(for: sampleDay) == "records/2026/12/2026-12-24.mac-a1b2c3.json")
+        box.record("sync: repo and branch validators reject traversal and malformed names",
+                   GitHubSyncConfig.isValidRepository("Bill-Fei/agent-island-usage") &&
+                   !GitHubSyncConfig.isValidRepository("invalid-repo") &&
+                   GitHubSyncConfig.isValidBranch("main") &&
+                   !GitHubSyncConfig.isValidBranch("../escape"))
+
+        // Case A: Public repository must be blocked by default
+        let publicTransport = MockGitHubTransport { req in
+            if req.url?.path == "/repos/Bill-Fei/public-repo" {
+                return (Data(#"{"full_name":"Bill-Fei/public-repo","private":false,"default_branch":"main","permissions":{"push":true}}"#.utf8), 200)
+            }
+            return (Data(), 404)
+        }
+        let publicClient = GitHubUsageSyncClient(transport: publicTransport)
+        let publicCfg = GitHubSyncConfig(enabled: true, repository: "Bill-Fei/public-repo", branch: "main", allowPublicRepository: false)
+        do {
+            _ = try await publicClient.syncRecords([sampleDay], config: publicCfg, token: "tok")
+            box.record("sync: public repo is blocked unless explicitly confirmed", false)
+        } catch let err as GitHubSyncError {
+            box.record("sync: public repo is blocked unless explicitly confirmed",
+                       err == .publicRepositoryBlocked("Bill-Fei/public-repo"))
+        } catch {
+            box.record("sync: public repo is blocked unless explicitly confirmed", false)
+        }
+
+        // Case B: Private repo with HTTP 409 conflict retries once and succeeds; second sync skips unchanged
+        var putAttempts = 0
+        let privateTransport = MockGitHubTransport { req in
+            let path = req.url?.path ?? ""
+            if req.httpMethod == "GET" && path == "/repos/Bill-Fei/agent-island-usage" {
+                return (Data(#"{"full_name":"Bill-Fei/agent-island-usage","private":true,"default_branch":"main","permissions":{"push":true}}"#.utf8), 200)
+            }
+            if req.httpMethod == "GET" && path.contains("/contents/records/") {
+                let sha = putAttempts == 0 ? "sha_old" : "sha_new"
+                return (Data("{\"sha\":\"\(sha)\"}".utf8), 200)
+            }
+            if req.httpMethod == "PUT" && path.contains("/contents/records/") {
+                putAttempts += 1
+                return (Data("{}".utf8), putAttempts == 1 ? 409 : 200)
+            }
+            return (Data(), 404)
+        }
+        let privateClient = GitHubUsageSyncClient(transport: privateTransport)
+        let privateCfg = GitHubSyncConfig(enabled: true, repository: "Bill-Fei/agent-island-usage", branch: "main")
+        if let (afterFirst, report1) = try? await privateClient.syncRecords([sampleDay], config: privateCfg, token: "tok") {
+            box.record("sync: 409 optimistic-lock conflict retries once and uploads cleanly",
+                       putAttempts == 2 && report1.uploadedDates == ["2026-12-24"] && afterFirst.lastSyncedHashes["2026-12-24"] != nil)
+            let beforeSecondCount = privateTransport.requests.count
+            if let (_, report2) = try? await privateClient.syncRecords([sampleDay], config: afterFirst, token: "tok") {
+                box.record("sync: unchanged daily record skips redundant PUT",
+                           report2.uploadedDates.isEmpty && report2.skippedUnchangedDates == ["2026-12-24"] &&
+                           privateTransport.requests.count == beforeSecondCount + 1)
+            } else {
+                box.record("sync: unchanged daily record skips redundant PUT", false)
+            }
+        } else {
+            box.record("sync: 409 optimistic-lock conflict retries once and uploads cleanly", false)
+        }
+
+        // Case C: Offline failure preserves pendingDates queue
+        let offlineTransport = MockGitHubTransport { req in
+            if req.httpMethod == "GET" && req.url?.path == "/repos/Bill-Fei/agent-island-usage" {
+                return (Data(#"{"full_name":"Bill-Fei/agent-island-usage","private":true,"default_branch":"main","permissions":{"push":true}}"#.utf8), 200)
+            }
+            throw GitHubSyncError.networkOffline
+        }
+        let offlineClient = GitHubUsageSyncClient(transport: offlineTransport)
+        if let (afterOffline, offReport) = try? await offlineClient.syncRecords([sampleDay], config: privateCfg, token: "tok") {
+            box.record("sync: offline upload queues failed date for later retry",
+                       offReport.failedDates == ["2026-12-24"] && afterOffline.pendingDates == ["2026-12-24"])
+        } else {
+            box.record("sync: offline upload queues failed date for later retry", false)
+        }
+
+        sem.signal()
+    }
+    sem.wait()
+    for (name, ok) in box.items { check(name, ok) }
+}
