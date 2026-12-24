@@ -244,11 +244,13 @@ public enum DailyUsagePrivacyGuard {
     ]
 
     public static func validate(jsonData: Data) -> Bool {
-        guard let root = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any] else {
-            return false
+        autoreleasepool {
+            guard let root = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any] else {
+                return false
+            }
+            guard Set(root.keys).isSubset(of: allowedTopKeys) else { return false }
+            return !containsForbiddenKeys(root)
         }
-        guard Set(root.keys).isSubset(of: allowedTopKeys) else { return false }
-        return !containsForbiddenKeys(root)
     }
 
     private static func containsForbiddenKeys(_ value: Any) -> Bool {
@@ -265,6 +267,151 @@ public enum DailyUsagePrivacyGuard {
 }
 
 // MARK: - Multi-Day Aggregation & Union Work Duration Engine
+
+/// Incremental streaming state machine for `events.jsonl` across all days.
+/// Consumes newly appended bytes without re-reading or retaining the full
+/// event journal in memory, auto-resetting if the file rotates or truncates.
+public struct HookEventLedgerState: Sendable {
+    private struct Active: Sendable {
+        let agent: AgentKind
+        let session: String?
+        let date: Date
+    }
+
+    private var fileInode: UInt64 = 0
+    private var offset: UInt64 = 0
+    private var active: [UUID: Active] = [:]
+    private var watermarks: [UUID: Date] = [:]
+    private var terminal: Set<UUID> = []
+    private var sessionsByTask: [UUID: String] = [:]
+    private var seenTurnIDs: Set<UUID> = []
+    public private(set) var intervals: [(agent: AgentKind, interval: DateInterval)] = []
+    public private(set) var turns: [(agent: AgentKind, date: Date)] = []
+    public private(set) var unknownDays: [Date] = []
+
+    public init() {}
+
+    public mutating func reset() {
+        fileInode = 0
+        offset = 0
+        active.removeAll()
+        watermarks.removeAll()
+        terminal.removeAll()
+        sessionsByTask.removeAll()
+        seenTurnIDs.removeAll()
+        intervals.removeAll()
+        turns.removeAll()
+        unknownDays.removeAll()
+    }
+
+    public mutating func consume(_ event: AgentEvent) {
+        guard let date = event.createdAt,
+              let rawAgent = event.agent,
+              event.sourceEvent != nil else { return }
+        let agent = AgentKind.resolve(rawAgent)
+        guard IntegrationConfiguration.providers.contains(agent) else { return }
+
+        if event.type == "source-unknown" {
+            active.removeAll()
+            unknownDays.append(date)
+            return
+        }
+        if event.type == "ambiguous-turn" {
+            if let session = event.sessionID {
+                for (id, val) in active where val.session == session && date >= val.date {
+                    active.removeValue(forKey: id)
+                    watermarks[id] = date
+                }
+            }
+            unknownDays.append(date)
+            return
+        }
+        if event.type == "end-session" {
+            guard let session = event.sessionID else { return }
+            for (id, val) in active where val.session == session && date >= val.date {
+                close(id, at: date, confirmed: true)
+                terminal.insert(id)
+                watermarks[id] = date
+            }
+            for (id, s) in sessionsByTask where s == session && date >= (watermarks[id] ?? .distantPast) {
+                terminal.insert(id)
+                watermarks[id] = date
+            }
+            return
+        }
+
+        guard event.type == "upsert", let id = event.id, let status = event.status else { return }
+        guard !terminal.contains(id), date >= (watermarks[id] ?? .distantPast) else { return }
+        watermarks[id] = date
+        if let session = event.sessionID { sessionsByTask[id] = session }
+        if seenTurnIDs.insert(id).inserted {
+            turns.append((agent, date))
+        }
+        if let old = event.replacesTaskID, let val = active.removeValue(forKey: old) {
+            active[id] = val
+        }
+        if event.sourceEvent == "UserPromptSubmit" && agent == .claude && event.sessionID != nil {
+            for (old, val) in active where old != id && val.session == event.sessionID {
+                active.removeValue(forKey: old)
+                unknownDays.append(date)
+            }
+        }
+        close(id, at: date, confirmed: true)
+        if [.completed, .failed, .cancelled].contains(status) { terminal.insert(id) }
+        if status == .running && event.requiresApproval != true {
+            active[id] = Active(agent: agent, session: event.sessionID, date: date)
+        }
+    }
+
+    private mutating func close(_ id: UUID, at date: Date, confirmed: Bool) {
+        guard let val = active[id], date >= val.date else { return }
+        active.removeValue(forKey: id)
+        let gap = date.timeIntervalSince(val.date)
+        if confirmed && gap <= AgentActivityMotion.unresolvedLimit {
+            if gap > 0 { intervals.append((val.agent, DateInterval(start: val.date, end: date))) }
+        } else {
+            unknownDays.append(date)
+            unknownDays.append(val.date)
+        }
+    }
+
+    /// Incrementally consumes newly appended events from `eventsURL`.
+    /// Returns `true` if any bytes were read or the file rotated/disappeared.
+    @discardableResult
+    public mutating func ingest(eventsURL: URL) -> Bool {
+        var info = stat()
+        guard lstat(eventsURL.path, &info) == 0,
+              (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_size >= 0 else {
+            if offset > 0 || fileInode != 0 {
+                reset()
+                return true
+            }
+            return false
+        }
+        let size = UInt64(info.st_size)
+        let inode = info.st_ino
+        var changed = false
+        if inode != fileInode || size < offset {
+            reset()
+            fileInode = inode
+            changed = true
+        }
+        if size == offset { return changed }
+
+        for _ in 0..<512 {
+            guard let batch = try? EventJournal.read(at: eventsURL, offset: offset, lineLimit: 2048) else { break }
+            if batch.end == batch.start { break }
+            offset = batch.end
+            for event in batch.events {
+                consume(event)
+            }
+            changed = true
+            if batch.blockedByOversizedLine || offset >= size { break }
+        }
+        return changed
+    }
+}
 
 public enum DailyUsageAggregator {
     public static func dayKey(for date: Date, calendar: Calendar = .autoupdatingCurrent) -> String {
@@ -287,91 +434,11 @@ public enum DailyUsageAggregator {
     public static func extractHookIntervals(
         from events: [AgentEvent]
     ) -> (intervals: [(agent: AgentKind, interval: DateInterval)], turns: [(agent: AgentKind, date: Date)], unknownDays: [Date]) {
-        struct Active {
-            let agent: AgentKind
-            let session: String?
-            let date: Date
-        }
-        var active: [UUID: Active] = [:]
-        var watermarks: [UUID: Date] = [:]
-        var terminal: Set<UUID> = []
-        var sessionsByTask: [UUID: String] = [:]
-        var seenTurnIDs: Set<UUID> = []
-        var intervals: [(AgentKind, DateInterval)] = []
-        var turns: [(AgentKind, Date)] = []
-        var unknown: [Date] = []
-
-        func close(_ id: UUID, at date: Date, confirmed: Bool) {
-            guard let val = active[id], date >= val.date else { return }
-            active.removeValue(forKey: id)
-            let gap = date.timeIntervalSince(val.date)
-            if confirmed && gap <= AgentActivityMotion.unresolvedLimit {
-                if gap > 0 { intervals.append((val.agent, DateInterval(start: val.date, end: date))) }
-            } else {
-                unknown.append(date)
-                unknown.append(val.date)
-            }
-        }
-
+        var state = HookEventLedgerState()
         for event in events {
-            guard let date = event.createdAt,
-                  let rawAgent = event.agent,
-                  event.sourceEvent != nil else { continue }
-            let agent = AgentKind.resolve(rawAgent)
-            guard IntegrationConfiguration.providers.contains(agent) else { continue }
-
-            if event.type == "source-unknown" {
-                active.removeAll()
-                unknown.append(date)
-                continue
-            }
-            if event.type == "ambiguous-turn" {
-                if let session = event.sessionID {
-                    for (id, val) in active where val.session == session && date >= val.date {
-                        active.removeValue(forKey: id)
-                        watermarks[id] = date
-                    }
-                }
-                unknown.append(date)
-                continue
-            }
-            if event.type == "end-session" {
-                guard let session = event.sessionID else { continue }
-                for (id, val) in active where val.session == session && date >= val.date {
-                    close(id, at: date, confirmed: true)
-                    terminal.insert(id)
-                    watermarks[id] = date
-                }
-                for (id, s) in sessionsByTask where s == session && date >= (watermarks[id] ?? .distantPast) {
-                    terminal.insert(id)
-                    watermarks[id] = date
-                }
-                continue
-            }
-
-            guard event.type == "upsert", let id = event.id, let status = event.status else { continue }
-            guard !terminal.contains(id), date >= (watermarks[id] ?? .distantPast) else { continue }
-            watermarks[id] = date
-            if let session = event.sessionID { sessionsByTask[id] = session }
-            if seenTurnIDs.insert(id).inserted {
-                turns.append((agent, date))
-            }
-            if let old = event.replacesTaskID, let val = active.removeValue(forKey: old) {
-                active[id] = val
-            }
-            if event.sourceEvent == "UserPromptSubmit" && agent == .claude && event.sessionID != nil {
-                for (old, val) in active where old != id && val.session == event.sessionID {
-                    active.removeValue(forKey: old)
-                    unknown.append(date)
-                }
-            }
-            close(id, at: date, confirmed: true)
-            if [.completed, .failed, .cancelled].contains(status) { terminal.insert(id) }
-            if status == .running && event.requiresApproval != true {
-                active[id] = Active(agent: agent, session: event.sessionID, date: date)
-            }
+            state.consume(event)
         }
-        return (intervals, turns, unknown)
+        return (state.intervals, state.turns, state.unknownDays)
     }
 
     /// Extracts local-observed execution intervals from persisted `LocalActivityEvent` rows.
@@ -415,6 +482,32 @@ public enum DailyUsageAggregator {
         calendar: Calendar = .autoupdatingCurrent
     ) -> [String: DailyUsageRecord] {
         let hookExtracted = extractHookIntervals(from: hookEvents)
+        return buildDailyRecords(
+            tokenRecords: tokenRecords,
+            hookIntervals: hookExtracted.intervals,
+            hookTurns: hookExtracted.turns,
+            hookUnknownDays: hookExtracted.unknownDays,
+            localSpans: localSpans,
+            localTurnDates: localTurnDates,
+            localActivityEvents: localActivityEvents,
+            deviceId: deviceId,
+            now: now,
+            calendar: calendar
+        )
+    }
+
+    public static func buildDailyRecords(
+        tokenRecords: [TokenUsageRecord],
+        hookIntervals: [(agent: AgentKind, interval: DateInterval)],
+        hookTurns: [(agent: AgentKind, date: Date)],
+        hookUnknownDays: [Date],
+        localSpans: [ModelTokenUsageScanner.ObservedActivitySpan],
+        localTurnDates: [(agent: AgentKind, date: Date)],
+        localActivityEvents: [LocalActivityEvent],
+        deviceId: String,
+        now: Date = Date(),
+        calendar: Calendar = .autoupdatingCurrent
+    ) -> [String: DailyUsageRecord] {
         let liveLocalExtracted = extractLocalActivityIntervals(from: localActivityEvents)
 
         // Group intervals by local calendar day (clipping cross-midnight spans cleanly).
@@ -438,7 +531,7 @@ public enum DailyUsageAggregator {
             }
         }
 
-        for (agent, interval) in hookExtracted.intervals {
+        for (agent, interval) in hookIntervals {
             addClipped(interval, agent: agent, into: &hookIntervalsByDay)
         }
         for span in localSpans where span.end > span.start {
@@ -447,13 +540,13 @@ public enum DailyUsageAggregator {
         for (agent, interval) in liveLocalExtracted.intervals {
             addClipped(interval, agent: agent, into: &localIntervalsByDay)
         }
-        for date in hookExtracted.unknownDays where date <= now {
+        for date in hookUnknownDays where date <= now {
             incompleteDays.insert(dayKey(for: date, calendar: calendar))
         }
 
         // Turns by day & agent
         var turnsByDay: [String: [String: Int]] = [:]
-        for (agent, date) in hookExtracted.turns where date <= now {
+        for (agent, date) in hookTurns where date <= now {
             let key = dayKey(for: date, calendar: calendar)
             turnsByDay[key, default: [:]][agent.rawValue, default: 0] += 1
         }
@@ -728,11 +821,14 @@ public struct DailyUsageLedgerStore: Sendable {
         let decoder = Self.makeDecoder()
         var records: [DailyUsageRecord] = []
         for file in files where file.pathExtension == "json" {
-            guard let flags = try? file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
-                  flags.isRegularFile == true, flags.isSymbolicLink != true,
-                  let data = try? Data(contentsOf: file),
-                  let record = try? decoder.decode(DailyUsageRecord.self, from: data) else { continue }
-            records.append(record)
+            let decoded: DailyUsageRecord? = autoreleasepool {
+                guard let flags = try? file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+                      flags.isRegularFile == true, flags.isSymbolicLink != true,
+                      let data = try? Data(contentsOf: file),
+                      let record = try? decoder.decode(DailyUsageRecord.self, from: data) else { return nil }
+                return record
+            }
+            if let decoded { records.append(decoded) }
         }
         return records.sorted { $0.date > $1.date }
     }

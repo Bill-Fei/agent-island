@@ -33,7 +33,14 @@ final class AIWorkDurationStore: ObservableObject {
         Task {
             let result = await Task.detached(priority: .utility) { () -> (AIWorkDuration, UInt64, Bool, Bool) in
                 var ledger = previous, offset = cursor
-                if !FileManager.default.fileExists(atPath: url.path) { return (ledger, offset, false, false) }
+                var info = stat()
+                guard lstat(url.path, &info) == 0, info.st_size >= 0 else {
+                    return (ledger, offset, false, false)
+                }
+                if UInt64(info.st_size) == offset {
+                    return (ledger, offset, false, false)
+                }
+                let dayStart = Calendar.autoupdatingCurrent.startOfDay(for: Date())
                 do {
                     // Bound each background pass; large journals continue on
                     // the next pass without blocking UI or dropping history.
@@ -46,9 +53,11 @@ final class AIWorkDurationStore: ObservableObject {
                             // exclude this whole batch rather than bridge it.
                             ledger.discontinuity(at: Date())
                         } else { for event in batch.events { ledger.consume(event) } }
+                        // Drop historical intervals after every batch so catch-up
+                        // never accumulates weeks of DateIntervals in memory.
+                        ledger.discardHistory(before: dayStart)
                         if batch.blockedByOversizedLine { return (ledger, offset, false, true) }
                         if batch.end == batch.start {
-                            ledger.discardHistory(before: Calendar.autoupdatingCurrent.startOfDay(for: Date()))
                             return (ledger, offset, false, false)
                         }
                     }

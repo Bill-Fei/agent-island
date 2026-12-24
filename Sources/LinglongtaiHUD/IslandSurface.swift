@@ -80,18 +80,28 @@ final class IslandSurface: ObservableObject {
     var isSettled: Bool { motion.isSettled }
 
     func contains(_ point: CGPoint) -> Bool {
+        // Fast O(1) bounding-box rejection avoids constructing CGPaths on every
+        // timer tick when the pointer is anywhere outside the top notch band.
+        let maxHeight = max(layout.hasPhysicalNotch ? layout.physicalHeight : 0, frame.height)
+        guard point.y >= 0, point.y <= maxHeight else { return false }
+        let maxWidth = max(layout.hasPhysicalNotch ? layout.physicalWidth : 0, frame.width)
+        let halfSpan = maxWidth / 2
+        let midX = IslandLayout.canvasSize.width / 2
+        guard point.x >= midX - halfSpan, point.x <= midX + halfSpan else { return false }
+
         // Negative calibration must not cut the real hardware out of the hover
         // region. When idle, only that physical region remains interactive.
         if layout.hasPhysicalNotch {
             let hardwareRect = CGRect(x: (IslandLayout.canvasSize.width - layout.physicalWidth) / 2,
                                       y: 0, width: layout.physicalWidth, height: layout.physicalHeight)
-            let overHardware = NotchSurfaceShape(shoulder: 0, bottomRadius: min(9, layout.physicalHeight * 0.3))
+            let overHardware = hardwareRect.contains(point) && NotchSurfaceShape(shoulder: 0, bottomRadius: min(9, layout.physicalHeight * 0.3))
                 .path(in: hardwareRect).contains(point)
             if frame.shellOpacity == 0 { return overHardware }
             if overHardware { return true }
         }
         let rect = CGRect(x: (IslandLayout.canvasSize.width - frame.width) / 2, y: 0,
                           width: frame.width, height: frame.height)
+        guard rect.contains(point) else { return false }
         return NotchSurfaceShape(shoulder: frame.shoulder, bottomRadius: frame.bottomRadius)
             .path(in: rect).contains(point)
     }

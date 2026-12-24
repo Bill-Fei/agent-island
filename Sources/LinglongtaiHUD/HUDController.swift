@@ -13,7 +13,10 @@ final class HUDController: NSObject {
     private var screenObserver: NSObjectProtocol?
     private var wakeObserver: NSObjectProtocol?
     private var sleepObserver: NSObjectProtocol?
+    private var accessibilityObserver: NSObjectProtocol?
     private var frameTimer: Timer?
+    private var currentFrameInterval: TimeInterval = 0
+    private var reduceMotionEnabled = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
     private var lastFrameTime = ProcessInfo.processInfo.systemUptime
     private var lastHeartbeatTime = -Double.infinity
     private var hiding = false
@@ -26,6 +29,8 @@ final class HUDController: NSObject {
     // Decision keys are ignored briefly after the review opens, so a keystroke
     // meant for another app can't approve a request the user hasn't read yet.
     private static let approvalArmDelay = 0.6
+    private static let activeFrameInterval: TimeInterval = 1.0 / 120
+    private static let idleFrameInterval: TimeInterval = 1.0 / 20
 
     override init() {
         super.init()
@@ -33,11 +38,19 @@ final class HUDController: NSObject {
         configureContextMenu()
         configureApprovalShortcuts()
         observeState()
-        // Sample the existing spring at 120 Hz for smoother high-refresh
-        // display motion. Task history caching and background polling remain
-        // independent; this does not change spring timing or rebound.
-        let timer = Timer(timeInterval: 1.0 / 120, repeats: true) { [weak self] _ in
+        setFrameTimer(interval: Self.activeFrameInterval)
+    }
+
+    private func setFrameTimer(interval: TimeInterval) {
+        guard abs(currentFrameInterval - interval) > 0.001 || frameTimer == nil else { return }
+        frameTimer?.invalidate()
+        currentFrameInterval = interval
+        lastFrameTime = ProcessInfo.processInfo.systemUptime
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
+        }
+        if interval >= Self.idleFrameInterval {
+            timer.tolerance = 0.01
         }
         RunLoop.main.add(timer, forMode: .common)
         frameTimer = timer
@@ -49,6 +62,7 @@ final class HUDController: NSObject {
         store.resetInteraction()
         positionOnNotchedScreen()
         surface.setTarget(store.presentation)
+        setFrameTimer(interval: Self.activeFrameInterval)
         panel.alphaValue = 1
         panel.orderFrontRegardless()
         syncApprovalAvailability()
@@ -59,6 +73,7 @@ final class HUDController: NSObject {
             hiding = true
             store.resetInteraction()
             surface.setTarget(.collapsed)
+            setFrameTimer(interval: Self.activeFrameInterval)
             syncApprovalAvailability()
         } else {
             show()
@@ -69,6 +84,7 @@ final class HUDController: NSObject {
         if !panel.isVisible || hiding { show() }
         detailsOpenedFromMenu = true
         store.showTaskDetails()
+        setFrameTimer(interval: Self.activeFrameInterval)
         panel.makeKeyAndOrderFront(nil)
     }
 
@@ -114,6 +130,15 @@ final class HUDController: NSObject {
         sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.store.resetInteraction() }
         }
+        accessibilityObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.reduceMotionEnabled = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            }
+        }
     }
 
     private func observeState() {
@@ -125,27 +150,43 @@ final class HUDController: NSObject {
             .sink { [weak self] presentation in
                 guard let self, !self.hiding else { return }
                 self.surface.setTarget(presentation)
+                self.setFrameTimer(interval: Self.activeFrameInterval)
             }
             .store(in: &cancellables)
         store.$notchOffset.removeDuplicates().dropFirst()
             .receive(on: RunLoop.main)
-            .sink { [weak self] _ in self?.positionOnNotchedScreen() }
+            .sink { [weak self] _ in
+                self?.positionOnNotchedScreen()
+                self?.setFrameTimer(interval: Self.activeFrameInterval)
+            }
             .store(in: &cancellables)
         store.$notchWidthAdjustment.removeDuplicates().dropFirst()
             .receive(on: RunLoop.main)
-            .sink { [weak self] _ in self?.positionOnNotchedScreen() }
+            .sink { [weak self] _ in
+                self?.positionOnNotchedScreen()
+                self?.setFrameTimer(interval: Self.activeFrameInterval)
+            }
             .store(in: &cancellables)
         store.$activityWidth.removeDuplicates().dropFirst()
             .receive(on: RunLoop.main)
-            .sink { [weak self] _ in self?.positionOnNotchedScreen() }
+            .sink { [weak self] _ in
+                self?.positionOnNotchedScreen()
+                self?.setFrameTimer(interval: Self.activeFrameInterval)
+            }
             .store(in: &cancellables)
         store.$mediumWingWidth.removeDuplicates().dropFirst()
             .receive(on: RunLoop.main)
-            .sink { [weak self] _ in self?.positionOnNotchedScreen() }
+            .sink { [weak self] _ in
+                self?.positionOnNotchedScreen()
+                self?.setFrameTimer(interval: Self.activeFrameInterval)
+            }
             .store(in: &cancellables)
         store.$approvalReviewExpanded.removeDuplicates().dropFirst()
             .receive(on: RunLoop.main)
-            .sink { [weak self] _ in self?.positionOnNotchedScreen() }
+            .sink { [weak self] _ in
+                self?.positionOnNotchedScreen()
+                self?.setFrameTimer(interval: Self.activeFrameInterval)
+            }
             .store(in: &cancellables)
     }
 
@@ -260,23 +301,36 @@ final class HUDController: NSObject {
             syncApprovalAvailability()
             lastHeartbeatTime = now
         }
-        guard panel.isVisible else { return }
+        guard panel.isVisible else {
+            setFrameTimer(interval: Self.idleFrameInterval)
+            return
+        }
 
         let mouse = NSEvent.mouseLocation
         let point = CGPoint(x: mouse.x - panel.frame.minX, y: panel.frame.maxY - mouse.y)
         let inside = surface.contains(point)
         // The rest of the fixed canvas is transparent AND click-through.
-        panel.ignoresMouseEvents = (!inside && !store.contextMenuIsOpen) || hiding
+        let shouldIgnoreMouse = (!inside && !store.contextMenuIsOpen) || hiding
+        if panel.ignoresMouseEvents != shouldIgnoreMouse {
+            panel.ignoresMouseEvents = shouldIgnoreMouse
+        }
         // Keyboard/menu opening must survive while the pointer is still at the
         // menu bar. Once it enters the island, normal hover/leave takes over.
         if store.presentation != .heavy || inside { detailsOpenedFromMenu = false }
         if !hiding && !detailsOpenedFromMenu { store.samplePointer(inside: inside, at: now) }
-        surface.advance(by: delta, reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+        if !surface.isSettled {
+            surface.advance(by: delta, reduceMotion: reduceMotionEnabled)
+        }
 
         if hiding && surface.isSettled {
             panel.orderOut(nil)
             hiding = false
         }
+
+        // Run at full 120 Hz during spring motion or active notch hover; step
+        // down to 20 Hz once settled so idle CPU stays near zero.
+        let needsHighRate = !surface.isSettled || hiding || inside || store.presentation == .approval
+        setFrameTimer(interval: needsHighRate ? Self.activeFrameInterval : Self.idleFrameInterval)
     }
 
     private func syncApprovalAvailability() {
@@ -292,6 +346,7 @@ final class HUDController: NSObject {
         if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
         if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
         if let sleepObserver { NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver) }
+        if let accessibilityObserver { NSWorkspace.shared.notificationCenter.removeObserver(accessibilityObserver) }
     }
 }
 

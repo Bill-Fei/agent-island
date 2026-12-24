@@ -83,6 +83,7 @@ public struct ModelTokenUsageScanner: Sendable {
         public var scannedFileCount: Int
         public var parsedFileCount: Int
         public var deduplicatedCount: Int
+        public var unchangedSinceLastScan: Bool
 
         public init(
             records: [TokenUsageRecord] = [],
@@ -90,7 +91,8 @@ public struct ModelTokenUsageScanner: Sendable {
             localTurnDates: [(agent: AgentKind, date: Date)] = [],
             scannedFileCount: Int = 0,
             parsedFileCount: Int = 0,
-            deduplicatedCount: Int = 0
+            deduplicatedCount: Int = 0,
+            unchangedSinceLastScan: Bool = false
         ) {
             self.records = records
             self.localSpans = localSpans
@@ -98,6 +100,7 @@ public struct ModelTokenUsageScanner: Sendable {
             self.scannedFileCount = scannedFileCount
             self.parsedFileCount = parsedFileCount
             self.deduplicatedCount = deduplicatedCount
+            self.unchangedSinceLastScan = unchangedSinceLastScan
         }
     }
 
@@ -154,6 +157,11 @@ public struct ModelTokenUsageScanner: Sendable {
 
     private var cache: [String: CachedFile] = [:]
     private var cacheDirty = false
+    private var dirtyFileUpdates = 0
+    private var lastPersistedAt = Date.distantPast
+    private var lastMaterializedKeys: Set<String> = []
+    private var lastScanKeysByWindow: [Int: Set<String>] = [:]
+    private var lastDeduplicatedCount = 0
     public let roots: SourceRoots
     public var lookbackDays: Int
     public let stateURL: URL?
@@ -162,37 +170,53 @@ public struct ModelTokenUsageScanner: Sendable {
         self.roots = roots
         self.lookbackDays = max(1, lookbackDays)
         self.stateURL = stateURL
-        if let stateURL,
-           let data = try? Data(contentsOf: stateURL),
-           let loaded = try? JSONDecoder().decode(PersistedCache.self, from: data),
-           loaded.version == 1 {
-            self.cache = loaded.files
+        if let stateURL {
+            let loaded: PersistedCache? = autoreleasepool {
+                guard let data = try? Data(contentsOf: stateURL),
+                      let parsed = try? JSONDecoder().decode(PersistedCache.self, from: data),
+                      parsed.version == 1 else { return nil }
+                return parsed
+            }
+            if let loaded {
+                self.cache = loaded.files
+                self.lastPersistedAt = Date()
+            }
         }
     }
 
-    public mutating func persistCacheIfNeeded() {
+    public mutating func persistCacheIfNeeded(force: Bool = true, now: Date = Date()) {
         guard cacheDirty, let stateURL else { return }
-        do {
-            try FileManager.default.createDirectory(at: stateURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            let data = try JSONEncoder().encode(PersistedCache(version: 1, files: cache))
-            try data.write(to: stateURL, options: .atomic)
-            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: stateURL.path)
-            cacheDirty = false
-        } catch {
-            // Non-fatal: in-memory cache stays valid.
+        if !force && dirtyFileUpdates < 10 && now.timeIntervalSince(lastPersistedAt) < 180 {
+            return
+        }
+        autoreleasepool {
+            do {
+                try FileManager.default.createDirectory(at: stateURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                let data = try JSONEncoder().encode(PersistedCache(version: 1, files: cache))
+                try data.write(to: stateURL, options: .atomic)
+                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: stateURL.path)
+                cacheDirty = false
+                dirtyFileUpdates = 0
+                lastPersistedAt = now
+            } catch {
+                // Non-fatal: in-memory cache stays valid.
+            }
         }
     }
 
     /// Scans sources modified within `windowDays` (defaults to `lookbackDays`).
     /// Pass a smaller `windowDays` (e.g. 7) for a sub-second cold first paint,
     /// then follow up with the full 35-day backfill.
-    public mutating func scan(now: Date = Date(), windowDays: Int? = nil) -> ScanResult {
+    public mutating func scan(
+        now: Date = Date(),
+        windowDays: Int? = nil,
+        skipBuildIfUnchanged: Bool = false,
+        persistImmediately: Bool = true
+    ) -> ScanResult {
         let effectiveDays = max(1, windowDays ?? lookbackDays)
         let cutoff = Calendar.autoupdatingCurrent.date(byAdding: .day, value: -effectiveDays, to: now)
             ?? now.addingTimeInterval(-Double(effectiveDays) * 86_400)
-        var rawRecords: [TokenUsageRecord] = []
-        var spans: [ObservedActivitySpan] = []
-        var turnDates: [(agent: AgentKind, date: Date)] = []
+        var liveKeyOrder: [String] = []
         var liveKeys: Set<String> = []
         var fileCount = 0
         var parsedCount = 0
@@ -200,32 +224,31 @@ public struct ModelTokenUsageScanner: Sendable {
         func ingest(url: URL, parser: (URL) -> ([TokenUsageRecord], [ObservedActivitySpan], [(AgentKind, Date)])) {
             guard let fp = Self.safeFingerprint(of: url) else { return }
             let key = IdentityDigest.digest(namespace: "scan-path-v1", components: [url.path])
-            liveKeys.insert(key)
+            if liveKeys.insert(key).inserted {
+                liveKeyOrder.append(key)
+            }
             fileCount += 1
             if let existing = cache[key], existing.fingerprint == fp {
-                rawRecords.append(contentsOf: existing.records.map { $0.toRecord() })
-                spans.append(contentsOf: existing.spans)
-                turnDates.append(contentsOf: existing.turnDates.map { ($0.agent, $0.date) })
                 return
             }
             parsedCount += 1
-            let parsed = parser(url)
-            let maxDate = now.addingTimeInterval(300)
-            let keepCutoff = Calendar.autoupdatingCurrent.date(byAdding: .day, value: -max(effectiveDays, lookbackDays), to: now)
-                ?? now.addingTimeInterval(-Double(max(effectiveDays, lookbackDays)) * 86_400)
-            let filteredRecords = parsed.0.filter { $0.timestamp >= keepCutoff && $0.timestamp <= maxDate }
-            let filteredSpans = parsed.1.filter { $0.end >= keepCutoff && $0.start <= maxDate }
-            let filteredTurns = parsed.2.filter { $0.1 >= keepCutoff && $0.1 <= maxDate }
-            cache[key] = CachedFile(
-                fingerprint: fp,
-                records: filteredRecords.map(CachedRecord.init),
-                spans: filteredSpans,
-                turnDates: filteredTurns.map { TurnStamp(agent: $0.0, date: $0.1) }
-            )
-            cacheDirty = true
-            rawRecords.append(contentsOf: filteredRecords)
-            spans.append(contentsOf: filteredSpans)
-            turnDates.append(contentsOf: filteredTurns)
+            autoreleasepool {
+                let parsed = parser(url)
+                let maxDate = now.addingTimeInterval(300)
+                let keepCutoff = Calendar.autoupdatingCurrent.date(byAdding: .day, value: -max(effectiveDays, lookbackDays), to: now)
+                    ?? now.addingTimeInterval(-Double(max(effectiveDays, lookbackDays)) * 86_400)
+                let filteredRecords = parsed.0.filter { $0.timestamp >= keepCutoff && $0.timestamp <= maxDate }
+                let filteredSpans = parsed.1.filter { $0.end >= keepCutoff && $0.start <= maxDate }
+                let filteredTurns = parsed.2.filter { $0.1 >= keepCutoff && $0.1 <= maxDate }
+                cache[key] = CachedFile(
+                    fingerprint: fp,
+                    records: filteredRecords.map(CachedRecord.init),
+                    spans: filteredSpans,
+                    turnDates: filteredTurns.map { TurnStamp(agent: $0.0, date: $0.1) }
+                )
+                cacheDirty = true
+                dirtyFileUpdates += 1
+            }
         }
 
         // 1. Magpie router (`usage.jsonl` + `usage-archive/*.jsonl.gz`)
@@ -283,21 +306,57 @@ public struct ModelTokenUsageScanner: Sendable {
         }
 
         // Only prune cache on full-window scans so Phase 1 doesn't evict cached Phase 2 files.
-        if windowDays == nil || effectiveDays >= lookbackDays {
+        var pruned = false
+        let isFullWindow = windowDays == nil || effectiveDays >= lookbackDays
+        if isFullWindow {
             let before = cache.count
             cache = cache.filter { liveKeys.contains($0.key) }
-            if cache.count != before { cacheDirty = true }
+            if cache.count != before {
+                cacheDirty = true
+                pruned = true
+            }
         }
-        persistCacheIfNeeded()
+        persistCacheIfNeeded(force: persistImmediately || isFullWindow, now: now)
+
+        let unchangedWindow = !pruned &&
+            parsedCount == 0 &&
+            !lastMaterializedKeys.isEmpty &&
+            liveKeys.isSubset(of: lastMaterializedKeys) &&
+            lastScanKeysByWindow[effectiveDays] == liveKeys
+        if skipBuildIfUnchanged && unchangedWindow {
+            return ScanResult(
+                records: [],
+                localSpans: [],
+                localTurnDates: [],
+                scannedFileCount: fileCount,
+                parsedFileCount: 0,
+                deduplicatedCount: lastDeduplicatedCount,
+                unchangedSinceLastScan: true
+            )
+        }
+
+        var rawRecords: [TokenUsageRecord] = []
+        var spans: [ObservedActivitySpan] = []
+        var turnDates: [(agent: AgentKind, date: Date)] = []
+        for key in liveKeyOrder {
+            guard let entry = cache[key] else { continue }
+            for rec in entry.records { rawRecords.append(rec.toRecord()) }
+            spans.append(contentsOf: entry.spans)
+            for turn in entry.turnDates { turnDates.append((turn.agent, turn.date)) }
+        }
 
         let (merged, deduped) = Self.deduplicate(rawRecords)
+        lastMaterializedKeys = isFullWindow ? liveKeys : lastMaterializedKeys.union(liveKeys)
+        lastScanKeysByWindow[effectiveDays] = liveKeys
+        lastDeduplicatedCount = deduped
         return ScanResult(
             records: merged,
             localSpans: spans,
             localTurnDates: turnDates,
             scannedFileCount: fileCount,
             parsedFileCount: parsedCount,
-            deduplicatedCount: deduped
+            deduplicatedCount: deduped,
+            unchangedSinceLastScan: false
         )
     }
 
@@ -386,42 +445,44 @@ public struct ModelTokenUsageScanner: Sendable {
     }
 
     private static func parseMagpieLine(_ lineData: Data, lineNumber: Int) -> TokenUsageRecord? {
-        guard let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
-              let rawTime = obj["t"] as? String,
-              let timestamp = AntigravityActivity.parseTimestamp(rawTime) else { return nil }
-        let counts = TokenCounts(
-            input: int64Value(obj["in"]),
-            output: int64Value(obj["out"]),
-            cacheRead: int64Value(obj["cache_read"]),
-            cacheWrite: int64Value(obj["cache_write"])
-        )
-        guard !counts.isEmpty else { return nil }
+        autoreleasepool {
+            guard let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
+                  let rawTime = obj["t"] as? String,
+                  let timestamp = AntigravityActivity.parseTimestamp(rawTime) else { return nil }
+            let counts = TokenCounts(
+                input: int64Value(obj["in"]),
+                output: int64Value(obj["out"]),
+                cacheRead: int64Value(obj["cache_read"]),
+                cacheWrite: int64Value(obj["cache_write"])
+            )
+            guard !counts.isEmpty else { return nil }
 
-        let rawModel = (obj["served"] as? String).flatMap(ModelDisplayCatalog.sanitizeModelID)
-            ?? (obj["model"] as? String).flatMap(ModelDisplayCatalog.sanitizeModelID)
-            ?? "unknown"
-        let attribution = UsageAttribution.fromMagpieAgent(obj["agent"] as? String)
-        let responseID = (obj["response_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let rid = (obj["rid"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let routeID = int64Value(obj["route_id"])
-        let dedupeKey: String
-        if let responseID, !responseID.isEmpty, responseID.utf8.count <= 128 {
-            dedupeKey = "resp:\(responseID)"
-        } else if let rid, !rid.isEmpty, rid.utf8.count <= 128 {
-            dedupeKey = "magpie:\(rid)"
-        } else {
-            dedupeKey = "magpie:\(rawTime):\(routeID):\(lineNumber)"
+            let rawModel = (obj["served"] as? String).flatMap(ModelDisplayCatalog.sanitizeModelID)
+                ?? (obj["model"] as? String).flatMap(ModelDisplayCatalog.sanitizeModelID)
+                ?? "unknown"
+            let attribution = UsageAttribution.fromMagpieAgent(obj["agent"] as? String)
+            let responseID = (obj["response_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rid = (obj["rid"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let routeID = int64Value(obj["route_id"])
+            let dedupeKey: String
+            if let responseID, !responseID.isEmpty, responseID.utf8.count <= 128 {
+                dedupeKey = "resp:\(responseID)"
+            } else if let rid, !rid.isEmpty, rid.utf8.count <= 128 {
+                dedupeKey = "magpie:\(rid)"
+            } else {
+                dedupeKey = "magpie:\(rawTime):\(routeID):\(lineNumber)"
+            }
+            let ms = (obj["ms"] as? NSNumber)?.intValue
+            return TokenUsageRecord(
+                dedupeKey: dedupeKey,
+                source: .magpie,
+                attribution: attribution,
+                modelID: rawModel,
+                timestamp: timestamp,
+                tokens: counts,
+                durationMs: ms.map { max(0, min($0, 1_800_000)) }
+            )
         }
-        let ms = (obj["ms"] as? NSNumber)?.intValue
-        return TokenUsageRecord(
-            dedupeKey: dedupeKey,
-            source: .magpie,
-            attribution: attribution,
-            modelID: rawModel,
-            timestamp: timestamp,
-            tokens: counts,
-            durationMs: ms.map { max(0, min($0, 1_800_000)) }
-        )
     }
 
     // MARK: - Claude Code Streaming Parser (handles 600+ MB transcripts in O(1) RAM)
@@ -472,44 +533,46 @@ public struct ModelTokenUsageScanner: Sendable {
     }
 
     private static func parseClaudeLine(_ lineData: Data, fileDigest: String, rowIndex: Int) -> TokenUsageRecord? {
-        guard let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
-              obj["type"] as? String == "assistant",
-              let rawTime = obj["timestamp"] as? String,
-              let timestamp = AntigravityActivity.parseTimestamp(rawTime),
-              let message = obj["message"] as? [String: Any],
-              let usage = message["usage"] as? [String: Any] else { return nil }
+        autoreleasepool {
+            guard let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
+                  obj["type"] as? String == "assistant",
+                  let rawTime = obj["timestamp"] as? String,
+                  let timestamp = AntigravityActivity.parseTimestamp(rawTime),
+                  let message = obj["message"] as? [String: Any],
+                  let usage = message["usage"] as? [String: Any] else { return nil }
 
-        let counts = TokenCounts(
-            input: int64Value(usage["input_tokens"]),
-            output: int64Value(usage["output_tokens"]),
-            cacheRead: int64Value(usage["cache_read_input_tokens"]),
-            cacheWrite: int64Value(usage["cache_creation_input_tokens"])
-        )
-        guard !counts.isEmpty else { return nil }
-        let rawModel = (message["model"] as? String).flatMap(ModelDisplayCatalog.sanitizeModelID)
-            ?? (obj["requestedModel"] as? String).flatMap(ModelDisplayCatalog.sanitizeModelID)
-            ?? "claude"
-        let msgID = (message["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let reqID = (obj["requestId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let uuid = (obj["uuid"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let dedupeKey: String
-        if let msgID, !msgID.isEmpty, msgID.utf8.count <= 128 {
-            dedupeKey = "resp:\(msgID)"
-        } else if let reqID, !reqID.isEmpty, reqID.utf8.count <= 128 {
-            dedupeKey = "claude-req:\(reqID)"
-        } else if let uuid, !uuid.isEmpty, uuid.utf8.count <= 128 {
-            dedupeKey = "claude-uuid:\(uuid)"
-        } else {
-            dedupeKey = "claude:\(fileDigest):\(rowIndex)"
+            let counts = TokenCounts(
+                input: int64Value(usage["input_tokens"]),
+                output: int64Value(usage["output_tokens"]),
+                cacheRead: int64Value(usage["cache_read_input_tokens"]),
+                cacheWrite: int64Value(usage["cache_creation_input_tokens"])
+            )
+            guard !counts.isEmpty else { return nil }
+            let rawModel = (message["model"] as? String).flatMap(ModelDisplayCatalog.sanitizeModelID)
+                ?? (obj["requestedModel"] as? String).flatMap(ModelDisplayCatalog.sanitizeModelID)
+                ?? "claude"
+            let msgID = (message["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let reqID = (obj["requestId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let uuid = (obj["uuid"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let dedupeKey: String
+            if let msgID, !msgID.isEmpty, msgID.utf8.count <= 128 {
+                dedupeKey = "resp:\(msgID)"
+            } else if let reqID, !reqID.isEmpty, reqID.utf8.count <= 128 {
+                dedupeKey = "claude-req:\(reqID)"
+            } else if let uuid, !uuid.isEmpty, uuid.utf8.count <= 128 {
+                dedupeKey = "claude-uuid:\(uuid)"
+            } else {
+                dedupeKey = "claude:\(fileDigest):\(rowIndex)"
+            }
+            return TokenUsageRecord(
+                dedupeKey: dedupeKey,
+                source: .claudeCode,
+                attribution: .claude,
+                modelID: rawModel,
+                timestamp: timestamp,
+                tokens: counts
+            )
         }
-        return TokenUsageRecord(
-            dedupeKey: dedupeKey,
-            source: .claudeCode,
-            attribution: .claude,
-            modelID: rawModel,
-            timestamp: timestamp,
-            tokens: counts
-        )
     }
 
     // MARK: - Codex Rollout Streaming Parser
@@ -549,61 +612,63 @@ public struct ModelTokenUsageScanner: Sendable {
             lineIndex += 1
             let hasContext = lineData.range(of: contextMarker) != nil
             let hasToken = lineData.range(of: tokenMarker) != nil
-            guard hasContext || hasToken,
-                  let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] else { return }
+            guard hasContext || hasToken else { return }
+            autoreleasepool {
+                guard let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] else { return }
 
-            let rowType = obj["type"] as? String
-            if rowType == "turn_context",
-               let payload = obj["payload"] as? [String: Any],
-               let model = (payload["model"] as? String).flatMap(ModelDisplayCatalog.sanitizeModelID) {
-                currentModel = model
-                return
+                let rowType = obj["type"] as? String
+                if rowType == "turn_context",
+                   let payload = obj["payload"] as? [String: Any],
+                   let model = (payload["model"] as? String).flatMap(ModelDisplayCatalog.sanitizeModelID) {
+                    currentModel = model
+                    return
+                }
+
+                guard rowType == "event_msg",
+                      let payload = obj["payload"] as? [String: Any],
+                      payload["type"] as? String == "token_count",
+                      let info = payload["info"] as? [String: Any],
+                      let totalObj = info["total_token_usage"] as? [String: Any],
+                      let rawTime = obj["timestamp"] as? String,
+                      let timestamp = AntigravityActivity.parseTimestamp(rawTime) else { return }
+
+                let curInput = ModelTokenUsageScanner.int64Value(totalObj["input_tokens"])
+                let curCached = ModelTokenUsageScanner.int64Value(totalObj["cached_input_tokens"])
+                let curCacheWrite = ModelTokenUsageScanner.int64Value(totalObj["cache_write_input_tokens"])
+                let curOutput = ModelTokenUsageScanner.int64Value(totalObj["output_tokens"])
+                let curTotal = max(ModelTokenUsageScanner.int64Value(totalObj["total_tokens"]), curInput + curOutput)
+
+                guard curTotal > prevTotal else { return }
+
+                let deltaInputTotal = max(0, curInput - prevInput)
+                let deltaCached = max(0, curCached - prevCached)
+                let deltaCacheWrite = max(0, curCacheWrite - prevCacheWrite)
+                let deltaOutput = max(0, curOutput - prevOutput)
+                let uncachedInput = max(0, deltaInputTotal - deltaCached - deltaCacheWrite)
+
+                prevInput = curInput
+                prevCached = curCached
+                prevCacheWrite = curCacheWrite
+                prevOutput = curOutput
+                prevTotal = curTotal
+
+                let counts = TokenCounts(
+                    input: uncachedInput,
+                    output: deltaOutput,
+                    cacheRead: deltaCached,
+                    cacheWrite: deltaCacheWrite
+                )
+                guard !counts.isEmpty else { return }
+                let ordinal = (obj["ordinal"] as? NSNumber)?.intValue ?? lineIndex
+                results.append(TokenUsageRecord(
+                    dedupeKey: "codex:\(fileDigest):\(ordinal)",
+                    source: .codex,
+                    attribution: .codex,
+                    modelID: currentModel,
+                    timestamp: timestamp,
+                    tokens: counts
+                ))
             }
-
-            guard rowType == "event_msg",
-                  let payload = obj["payload"] as? [String: Any],
-                  payload["type"] as? String == "token_count",
-                  let info = payload["info"] as? [String: Any],
-                  let totalObj = info["total_token_usage"] as? [String: Any],
-                  let rawTime = obj["timestamp"] as? String,
-                  let timestamp = AntigravityActivity.parseTimestamp(rawTime) else { return }
-
-            let curInput = ModelTokenUsageScanner.int64Value(totalObj["input_tokens"])
-            let curCached = ModelTokenUsageScanner.int64Value(totalObj["cached_input_tokens"])
-            let curCacheWrite = ModelTokenUsageScanner.int64Value(totalObj["cache_write_input_tokens"])
-            let curOutput = ModelTokenUsageScanner.int64Value(totalObj["output_tokens"])
-            let curTotal = max(ModelTokenUsageScanner.int64Value(totalObj["total_tokens"]), curInput + curOutput)
-
-            guard curTotal > prevTotal else { return }
-
-            let deltaInputTotal = max(0, curInput - prevInput)
-            let deltaCached = max(0, curCached - prevCached)
-            let deltaCacheWrite = max(0, curCacheWrite - prevCacheWrite)
-            let deltaOutput = max(0, curOutput - prevOutput)
-            let uncachedInput = max(0, deltaInputTotal - deltaCached - deltaCacheWrite)
-
-            prevInput = curInput
-            prevCached = curCached
-            prevCacheWrite = curCacheWrite
-            prevOutput = curOutput
-            prevTotal = curTotal
-
-            let counts = TokenCounts(
-                input: uncachedInput,
-                output: deltaOutput,
-                cacheRead: deltaCached,
-                cacheWrite: deltaCacheWrite
-            )
-            guard !counts.isEmpty else { return }
-            let ordinal = (obj["ordinal"] as? NSNumber)?.intValue ?? lineIndex
-            results.append(TokenUsageRecord(
-                dedupeKey: "codex:\(fileDigest):\(ordinal)",
-                source: .codex,
-                attribution: .codex,
-                modelID: currentModel,
-                timestamp: timestamp,
-                tokens: counts
-            ))
         }
     }
 
@@ -623,35 +688,37 @@ public struct ModelTokenUsageScanner: Sendable {
         streamSafeLines(url: url, maxLineBytes: 512 * 1024) { lineData in
             let isPlanner = lineData.range(of: plannerMarker) != nil
             let isUser = lineData.range(of: userMarker) != nil
-            guard isPlanner || isUser,
-                  let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
-                  let type = obj["type"] as? String,
-                  let rawTime = obj["created_at"] as? String,
-                  let timestamp = AntigravityActivity.parseTimestamp(rawTime) else { return }
+            guard isPlanner || isUser else { return }
+            autoreleasepool {
+                guard let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
+                      let type = obj["type"] as? String,
+                      let rawTime = obj["created_at"] as? String,
+                      let timestamp = AntigravityActivity.parseTimestamp(rawTime) else { return }
 
-            stepTimestamps.append(timestamp)
-            if type == "USER_INPUT" {
-                turns.append((.antigravity, timestamp))
-                return
+                stepTimestamps.append(timestamp)
+                if type == "USER_INPUT" {
+                    turns.append((.antigravity, timestamp))
+                    return
+                }
+                guard type == "PLANNER_RESPONSE" else { return }
+                let counts = TokenCounts(
+                    input: int64Value(obj["input_tokens"]),
+                    output: int64Value(obj["output_tokens"]),
+                    cacheRead: int64Value(obj["cache_read_tokens"]),
+                    cacheWrite: int64Value(obj["cache_creation_tokens"])
+                )
+                guard !counts.isEmpty else { return }
+                let stepIdx = (obj["step_index"] as? NSNumber)?.intValue ?? records.count
+                let modelID = (obj["model"] as? String).flatMap(ModelDisplayCatalog.sanitizeModelID) ?? "antigravity"
+                records.append(TokenUsageRecord(
+                    dedupeKey: "agy:\(convDigest):\(stepIdx)",
+                    source: .antigravity,
+                    attribution: .antigravity,
+                    modelID: modelID,
+                    timestamp: timestamp,
+                    tokens: counts
+                ))
             }
-            guard type == "PLANNER_RESPONSE" else { return }
-            let counts = TokenCounts(
-                input: int64Value(obj["input_tokens"]),
-                output: int64Value(obj["output_tokens"]),
-                cacheRead: int64Value(obj["cache_read_tokens"]),
-                cacheWrite: int64Value(obj["cache_creation_tokens"])
-            )
-            guard !counts.isEmpty else { return }
-            let stepIdx = (obj["step_index"] as? NSNumber)?.intValue ?? records.count
-            let modelID = (obj["model"] as? String).flatMap(ModelDisplayCatalog.sanitizeModelID) ?? "antigravity"
-            records.append(TokenUsageRecord(
-                dedupeKey: "agy:\(convDigest):\(stepIdx)",
-                source: .antigravity,
-                attribution: .antigravity,
-                modelID: modelID,
-                timestamp: timestamp,
-                tokens: counts
-            ))
         }
         let spans = coalesceActivitySpans(agent: .antigravity, timestamps: stepTimestamps)
         return (records, spans, turns)
@@ -708,44 +775,46 @@ public struct ModelTokenUsageScanner: Sendable {
     // MARK: - Grok Bot Local Span Parser
 
     public static func parseGrokBotActivitySpans(url: URL) -> (spans: [ObservedActivitySpan], turns: [(AgentKind, Date)]) {
-        guard let data = readSafeRegularFile(url, maxBytes: GrokBotActivity.maxFileBytes),
-              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let value = root["value"] as? [String: Any],
-              let entries = value["entries"] as? [[String: Any]] else { return ([], []) }
+        autoreleasepool {
+            guard let data = readSafeRegularFile(url, maxBytes: GrokBotActivity.maxFileBytes),
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let value = root["value"] as? [String: Any],
+                  let entries = value["entries"] as? [[String: Any]] else { return ([], []) }
 
-        var spans: [ObservedActivitySpan] = []
-        var turns: [(AgentKind, Date)] = []
-        var currentUserStart: Date?
-        var latestReplyEnd: Date?
+            var spans: [ObservedActivitySpan] = []
+            var turns: [(AgentKind, Date)] = []
+            var currentUserStart: Date?
+            var latestReplyEnd: Date?
 
-        func flushTurn() {
-            if let start = currentUserStart, let end = latestReplyEnd, end > start {
-                let duration = end.timeIntervalSince(start)
-                if duration <= AgentActivityMotion.unresolvedLimit {
-                    spans.append(ObservedActivitySpan(agent: .grokBot, start: start, end: end, turns: 1))
+            func flushTurn() {
+                if let start = currentUserStart, let end = latestReplyEnd, end > start {
+                    let duration = end.timeIntervalSince(start)
+                    if duration <= AgentActivityMotion.unresolvedLimit {
+                        spans.append(ObservedActivitySpan(agent: .grokBot, start: start, end: end, turns: 1))
+                    }
+                }
+                currentUserStart = nil
+                latestReplyEnd = nil
+            }
+
+            for entry in entries {
+                guard let ms = entry["timestampMs"] as? Double else { continue }
+                let date = Date(timeIntervalSince1970: ms / 1000.0)
+                let kind = entry["kind"] as? String
+                let role = entry["role"] as? String
+                if kind == "message" && role == "user" {
+                    flushTurn()
+                    currentUserStart = date
+                    turns.append((.grokBot, date))
+                } else if kind == "send-message", let start = currentUserStart, date >= start {
+                    if date.timeIntervalSince(latestReplyEnd ?? start) <= 300 {
+                        latestReplyEnd = date
+                    }
                 }
             }
-            currentUserStart = nil
-            latestReplyEnd = nil
+            flushTurn()
+            return (spans, turns)
         }
-
-        for entry in entries {
-            guard let ms = entry["timestampMs"] as? Double else { continue }
-            let date = Date(timeIntervalSince1970: ms / 1000.0)
-            let kind = entry["kind"] as? String
-            let role = entry["role"] as? String
-            if kind == "message" && role == "user" {
-                flushTurn()
-                currentUserStart = date
-                turns.append((.grokBot, date))
-            } else if kind == "send-message", let start = currentUserStart, date >= start {
-                if date.timeIntervalSince(latestReplyEnd ?? start) <= 300 {
-                    latestReplyEnd = date
-                }
-            }
-        }
-        flushTurn()
-        return (spans, turns)
     }
 
     // MARK: - Constant-Memory Streaming Line Reader
@@ -791,8 +860,10 @@ public struct ModelTokenUsageScanner: Sendable {
                         if !overflow {
                             if lineBuffer.count + segLen <= maxLineBytes {
                                 if lineBuffer.isEmpty && segLen > 0 {
-                                    // Fast zero-copy view path when entire line sits in this chunk.
-                                    let direct = Data(bytes: base.advanced(by: cursor), count: segLen)
+                                    // True zero-copy view when entire line sits in this chunk
+                                    // (`onLine` is synchronous and non-escaping).
+                                    let ptr = UnsafeMutableRawPointer(mutating: base.advanced(by: cursor))
+                                    let direct = Data(bytesNoCopy: ptr, count: segLen, deallocator: .none)
                                     onLine(direct)
                                 } else {
                                     if segLen > 0 { lineBuffer.append(base.advanced(by: cursor), count: segLen) }

@@ -28,7 +28,11 @@ final class UsageDashboardStore: ObservableObject {
     private let ledgerStore: DailyUsageLedgerStore
     private let syncClient = GitHubUsageSyncClient()
     private var scanner: ModelTokenUsageScanner
+    private var hookEventLedger = HookEventLedgerState()
+    private var lastLocalActivityFingerprint = ""
+    private var lastBuiltDayKey = ""
     private var refreshTimer: Timer?
+    private var terminateObserver: NSObjectProtocol?
     private var refreshGeneration: UInt64 = 0
     private var syncGeneration: UInt64 = 0
     private var verifyGeneration: UInt64 = 0
@@ -73,10 +77,20 @@ final class UsageDashboardStore: ObservableObject {
         refreshTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refreshNow(windowDays: 7) }
         }
+        terminateObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.scanner.persistCacheIfNeeded(force: true)
+            }
+        }
     }
 
     deinit {
         refreshTimer?.invalidate()
+        if let terminateObserver { NotificationCenter.default.removeObserver(terminateObserver) }
     }
 
     // MARK: - Computed Today Convenience
@@ -154,16 +168,35 @@ final class UsageDashboardStore: ObservableObject {
         refreshGeneration &+= 1
         let generation = refreshGeneration
         let currentScanner = scanner
+        let currentHookLedger = hookEventLedger
+        let prevLocalFingerprint = lastLocalActivityFingerprint
+        let prevBuiltDay = lastBuiltDayKey
+        let hasExistingRecords = !dailyRecords.isEmpty
         let store = ledgerStore
         let eventsURL = LinglongtaiPaths.events
         let now = Date()
+        let currentDayKey = DailyUsageAggregator.dayKey(for: now)
 
         Task {
             let outcome = await Task.detached(priority: .utility) {
-                () -> (ModelTokenUsageScanner, [DailyUsageRecord], [String], Int, Int) in
+                () -> (ModelTokenUsageScanner, HookEventLedgerState, String, String, [DailyUsageRecord]?, [String], Int, Int) in
                 var sc = currentScanner
-                let scanResult = sc.scan(now: now, windowDays: windowDays)
-                let hookEvents = Self.readAllHookEvents(at: eventsURL)
+                var hookLedger = currentHookLedger
+                let hookChanged = hookLedger.ingest(eventsURL: eventsURL)
+                let localFingerprint = Self.fileFingerprint(at: store.localActivityURL)
+                let localChanged = localFingerprint != prevLocalFingerprint
+                let canSkipBuild = hasExistingRecords && !hookChanged && !localChanged && currentDayKey == prevBuiltDay
+
+                let scanResult = sc.scan(
+                    now: now,
+                    windowDays: windowDays,
+                    skipBuildIfUnchanged: canSkipBuild,
+                    persistImmediately: windowDays == nil
+                )
+                if scanResult.unchangedSinceLastScan {
+                    return (sc, hookLedger, localFingerprint, currentDayKey, nil, [], scanResult.scannedFileCount, scanResult.deduplicatedCount)
+                }
+
                 let cutoff = Calendar.autoupdatingCurrent.date(byAdding: .day, value: -90, to: now)
                     ?? now.addingTimeInterval(-90 * 86_400)
                 let localEvents = store.readLocalActivities(since: cutoff)
@@ -171,7 +204,9 @@ final class UsageDashboardStore: ObservableObject {
 
                 let freshByDay = DailyUsageAggregator.buildDailyRecords(
                     tokenRecords: scanResult.records,
-                    hookEvents: hookEvents,
+                    hookIntervals: hookLedger.intervals,
+                    hookTurns: hookLedger.turns,
+                    hookUnknownDays: hookLedger.unknownDays,
                     localSpans: scanResult.localSpans,
                     localTurnDates: scanResult.localTurnDates,
                     localActivityEvents: localEvents,
@@ -180,21 +215,26 @@ final class UsageDashboardStore: ObservableObject {
                 )
                 let changedDates = (try? store.saveMerged(freshByDay, now: now)) ?? []
                 let allRecords = store.loadAllDailyRecords()
-                return (sc, allRecords, changedDates, scanResult.scannedFileCount, scanResult.deduplicatedCount)
+                return (sc, hookLedger, localFingerprint, currentDayKey, allRecords, changedDates, scanResult.scannedFileCount, scanResult.deduplicatedCount)
             }.value
 
             guard self.refreshGeneration == generation else { return }
             self.scanner = outcome.0
-            self.dailyRecords = outcome.1
-            self.scannedFileCount = outcome.3
-            self.deduplicatedCount = outcome.4
+            self.hookEventLedger = outcome.1
+            self.lastLocalActivityFingerprint = outcome.2
+            self.lastBuiltDayKey = outcome.3
+            if let refreshedRecords = outcome.4 {
+                self.dailyRecords = refreshedRecords
+            }
+            self.scannedFileCount = outcome.6
+            self.deduplicatedCount = outcome.7
             self.lastScannedAt = Date()
             self.isScanning = false
 
             if windowDays == nil { self.hasCompletedBackfill = true }
 
-            if !outcome.2.isEmpty && self.syncConfig.enabled {
-                let mergedPending = Set(self.syncConfig.pendingDates).union(outcome.2).sorted()
+            if !outcome.5.isEmpty && self.syncConfig.enabled {
+                let mergedPending = Set(self.syncConfig.pendingDates).union(outcome.5).sorted()
                 if mergedPending != self.syncConfig.pendingDates {
                     self.syncConfig.pendingDates = mergedPending
                     try? self.syncConfig.save(to: LinglongtaiPaths.usageSyncConfig)
@@ -441,18 +481,10 @@ final class UsageDashboardStore: ObservableObject {
 
     // MARK: - Helpers
 
-    nonisolated private static func readAllHookEvents(at url: URL) -> [AgentEvent] {
-        guard FileManager.default.fileExists(atPath: url.path) else { return [] }
-        var events: [AgentEvent] = []
-        var offset: UInt64 = 0
-        for _ in 0..<256 {
-            guard let batch = try? EventJournal.read(at: url, offset: offset, lineLimit: 2048) else { break }
-            if batch.end == batch.start { break }
-            offset = batch.end
-            events.append(contentsOf: batch.events)
-            if batch.blockedByOversizedLine { break }
-        }
-        return events
+    nonisolated private static func fileFingerprint(at url: URL) -> String {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else { return "" }
+        return "\(info.st_ino):\(info.st_size):\(info.st_mtimespec.tv_sec):\(info.st_mtimespec.tv_nsec)"
     }
 
     private static func makeDemoRecords() -> [DailyUsageRecord] {

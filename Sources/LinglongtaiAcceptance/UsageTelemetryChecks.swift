@@ -257,4 +257,85 @@ func runUsageTelemetryChecks(check: (String, Bool) -> Void) {
     }
     sem.wait()
     for (name, ok) in box.items { check(name, ok) }
+
+    // 10. Incremental HookEventLedgerState matches batch extraction across appends & rotation
+    do {
+        let perfRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("island-usage-perf-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: perfRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: perfRoot) }
+
+        let eventsURL = perfRoot.appendingPathComponent("events.jsonl")
+        let id1 = UUID()
+        let id2 = UUID()
+        let t0 = Date(timeIntervalSince1970: 1_766_534_400)
+        let ev1 = AgentEvent(type: "upsert", id: id1, agent: "Claude", title: "t1", status: .running,
+                             createdAt: t0, sourceEvent: "UserPromptSubmit", sessionID: "s1")
+        let ev2 = AgentEvent(type: "upsert", id: id1, agent: "Claude", title: "t1", status: .completed,
+                             createdAt: t0.addingTimeInterval(120), sourceEvent: "Stop", sessionID: "s1")
+        let ev3 = AgentEvent(type: "upsert", id: id2, agent: "Codex", title: "t2", status: .running,
+                             createdAt: t0.addingTimeInterval(200), sourceEvent: "UserPromptSubmit", sessionID: "s2")
+        let ev4 = AgentEvent(type: "upsert", id: id2, agent: "Codex", title: "t2", status: .completed,
+                             createdAt: t0.addingTimeInterval(260), sourceEvent: "Stop", sessionID: "s2")
+        let enc = JSONEncoder()
+        func line(_ e: AgentEvent) -> Data { (try! enc.encode(e)) + Data([0x0A]) }
+
+        try (line(ev1) + line(ev2)).write(to: eventsURL)
+        var ledger = HookEventLedgerState()
+        let changed1 = ledger.ingest(eventsURL: eventsURL)
+        let changedIdle = ledger.ingest(eventsURL: eventsURL)
+        check("ledger: incremental ingest detects initial bytes and skips unchanged polls",
+              changed1 && !changedIdle && ledger.intervals.count == 1 && ledger.turns.count == 1)
+
+        if let h = try? FileHandle(forWritingTo: eventsURL) {
+            _ = try? h.seekToEnd()
+            try? h.write(contentsOf: line(ev3) + line(ev4))
+            try? h.close()
+        }
+        let changed2 = ledger.ingest(eventsURL: eventsURL)
+        let batch = DailyUsageAggregator.extractHookIntervals(from: [ev1, ev2, ev3, ev4])
+        check("ledger: appended hook events match batch extraction exactly",
+              changed2 && ledger.intervals.count == batch.intervals.count &&
+              ledger.turns.count == batch.turns.count &&
+              Int(DailyUsageAggregator.unionDuration(ledger.intervals.map(\.1)).rounded()) == 180)
+
+        // Truncate/replace file: state resets cleanly instead of keeping stale intervals.
+        try (line(ev3) + line(ev4)).write(to: eventsURL, options: .atomic)
+        let changedReset = ledger.ingest(eventsURL: eventsURL)
+        check("ledger: truncated/replaced events.jsonl resets incremental state cleanly",
+              changedReset && ledger.intervals.count == 1 &&
+              Int(DailyUsageAggregator.unionDuration(ledger.intervals.map(\.1)).rounded()) == 60)
+
+        // 11. ModelTokenUsageScanner unchanged-window fast-path skips redundant materialization
+        let scanRoot = perfRoot.appendingPathComponent("fast-scan", isDirectory: true)
+        let mpDir = scanRoot.appendingPathComponent("magpie", isDirectory: true)
+        try FileManager.default.createDirectory(at: mpDir, withIntermediateDirectories: true)
+        let now = Date()
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime]
+        let row1 = #"{"t":"\#(iso.string(from: now.addingTimeInterval(-60)))","agent":"claude-code","served":"claude-opus-4-6","in":100,"out":50,"cache_read":0,"cache_write":0,"response_id":"fast_1"}"# + "\n"
+        let usageFile = mpDir.appendingPathComponent("usage.jsonl")
+        try Data(row1.utf8).write(to: usageFile)
+
+        let emptyDir = scanRoot.appendingPathComponent("empty", isDirectory: true)
+        let roots = ModelTokenUsageScanner.SourceRoots(
+            magpieDirectory: mpDir,
+            claudeProjectsDirectory: emptyDir,
+            codexSessionsDirectory: emptyDir,
+            antigravityRoots: [],
+            grokBotDirectory: emptyDir
+        )
+        var scanner = ModelTokenUsageScanner(roots: roots, lookbackDays: 35, stateURL: scanRoot.appendingPathComponent("state.json"))
+        let first = scanner.scan(now: now, windowDays: 7, skipBuildIfUnchanged: true, persistImmediately: true)
+        let second = scanner.scan(now: now, windowDays: 7, skipBuildIfUnchanged: true, persistImmediately: false)
+        let thirdFull = scanner.scan(now: now, windowDays: nil, skipBuildIfUnchanged: true, persistImmediately: true)
+        let fourthBackTo7 = scanner.scan(now: now, windowDays: 7, skipBuildIfUnchanged: true, persistImmediately: false)
+        check("scanner: skipBuildIfUnchanged short-circuits unchanged window and survives 35d->7d alternation",
+              !first.unchangedSinceLastScan && first.records.count == 1 &&
+              second.unchangedSinceLastScan &&
+              !thirdFull.unchangedSinceLastScan &&
+              fourthBackTo7.unchangedSinceLastScan)
+    } catch {
+        check("perf: incremental ledger & fast-path scanner check threw unexpectedly", false)
+    }
 }

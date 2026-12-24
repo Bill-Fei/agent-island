@@ -12,7 +12,10 @@ final class ConversationTitleStore: ObservableObject {
     private var workBuddyTitles: [String: String] = [:]
     private var claudeTitles: [String: String] = [:]
     private var antigravityTitles: [String: String] = [:]
-    private var claudeReader = ClaudeConversationTitles()
+    private var claudeReader = ClaudeConversationTitles(
+        stateURL: LinglongtaiPaths.applicationSupport.appendingPathComponent("claude-titles-cache.json"),
+        maxFileAge: 14 * 86_400
+    )
 
     private init() {
         let arguments = ProcessInfo.processInfo.arguments

@@ -34,57 +34,171 @@ final class ClaudeChatObserver {
         var scanComplete = true
     }
 
+    private nonisolated static let claudeBundleID = "com.anthropic.claudefordesktop"
+
     var onSnapshot: ((Snapshot) -> Void)?
     var onDiagnostic: ((Diagnostic) -> Void)?
     private var timer: Timer?
+    private var activePollInterval: TimeInterval = 0
     private var pollInFlight = false
     private var lastSnapshot: Snapshot?
     private var lastDiagnostic: Diagnostic?
     private var runningSessionID: String?
     private var lastRunningDelivery = Date.distantPast
+    private var cachedClaudeProcess: (pid: pid_t, launch: TimeInterval)?
+    private var claudeIsFrontmost = false
+    private var workspaceObservers: [NSObjectProtocol] = []
 
-    deinit { timer?.invalidate() }
+    deinit {
+        timer?.invalidate()
+        for observer in workspaceObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        }
+    }
 
     func start() {
         guard timer == nil else { return }
-        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.poll() }
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        self.timer = timer
+        installWorkspaceObservers()
+        refreshCachedClaudeProcess()
+        rescheduleTimer(interval: desiredPollInterval())
         poll()
     }
 
     func stop() {
         timer?.invalidate()
         timer = nil
+        activePollInterval = 0
+        for observer in workspaceObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        }
+        workspaceObservers.removeAll()
     }
 
     /// Run one bounded accessibility read immediately after a manual HUD
     /// resync. This does not send anything to Claude or create a new turn.
     func refreshNow() {
+        refreshCachedClaudeProcess()
         poll()
+    }
+
+    private func installWorkspaceObservers() {
+        guard workspaceObservers.isEmpty else { return }
+        let nc = NSWorkspace.shared.notificationCenter
+        workspaceObservers.append(nc.addObserver(
+            forName: NSWorkspace.didLaunchApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  app.bundleIdentifier == Self.claudeBundleID else { return }
+            let pid = app.processIdentifier
+            let launch = app.launchDate?.timeIntervalSince1970 ?? 0
+            MainActor.assumeIsolated {
+                self?.cachedClaudeProcess = (pid, launch)
+                self?.claudeIsFrontmost = app.isActive
+                self?.rescheduleTimerIfNeeded()
+                self?.poll()
+            }
+        })
+        workspaceObservers.append(nc.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  app.bundleIdentifier == Self.claudeBundleID else { return }
+            MainActor.assumeIsolated {
+                self?.cachedClaudeProcess = nil
+                self?.claudeIsFrontmost = false
+                self?.receive(Observation(diagnostic: .notRunning))
+                self?.rescheduleTimerIfNeeded()
+            }
+        })
+        workspaceObservers.append(nc.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            let isClaude = app.bundleIdentifier == Self.claudeBundleID
+            let pid = app.processIdentifier
+            let launch = app.launchDate?.timeIntervalSince1970 ?? 0
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let wasFrontmost = self.claudeIsFrontmost
+                self.claudeIsFrontmost = isClaude
+                if isClaude {
+                    self.cachedClaudeProcess = (pid, launch)
+                    self.rescheduleTimerIfNeeded()
+                    if !wasFrontmost { self.poll() }
+                } else if wasFrontmost {
+                    self.rescheduleTimerIfNeeded()
+                }
+            }
+        })
+    }
+
+    private func refreshCachedClaudeProcess() {
+        if let app = NSWorkspace.shared.runningApplications.first(where: {
+            $0.bundleIdentifier == Self.claudeBundleID
+        }) {
+            cachedClaudeProcess = (app.processIdentifier, app.launchDate?.timeIntervalSince1970 ?? 0)
+            claudeIsFrontmost = app.isActive
+        } else {
+            cachedClaudeProcess = nil
+            claudeIsFrontmost = false
+        }
+    }
+
+    private func desiredPollInterval() -> TimeInterval {
+        if cachedClaudeProcess == nil { return 5.0 }
+        if lastDiagnostic == .running || runningSessionID != nil { return 0.6 }
+        if lastDiagnostic == .codeMode || lastDiagnostic == .permissionRequired { return 3.0 }
+        return claudeIsFrontmost ? 1.2 : 3.0
+    }
+
+    private func rescheduleTimerIfNeeded() {
+        guard timer != nil else { return }
+        let target = desiredPollInterval()
+        if abs(target - activePollInterval) > 0.05 {
+            rescheduleTimer(interval: target)
+        }
+    }
+
+    private func rescheduleTimer(interval: TimeInterval) {
+        timer?.invalidate()
+        activePollInterval = interval
+        let next = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.poll() }
+        }
+        next.tolerance = min(0.3, interval * 0.2)
+        RunLoop.main.add(next, forMode: .common)
+        self.timer = next
     }
 
     private func poll() {
         guard !pollInFlight else { return }
-        guard let app = NSWorkspace.shared.runningApplications.first(where: {
-            $0.bundleIdentifier == "com.anthropic.claudefordesktop"
-        }) else {
+        // Fast O(1) liveness check instead of enumerating all runningApplications on Main Thread.
+        if let cached = cachedClaudeProcess, kill(cached.pid, 0) != 0 && errno == ESRCH {
+            refreshCachedClaudeProcess()
+        }
+        guard let target = cachedClaudeProcess else {
             receive(Observation(diagnostic: .notRunning))
+            rescheduleTimerIfNeeded()
             return
         }
-        let pid = app.processIdentifier
-        let launch = app.launchDate?.timeIntervalSince1970 ?? 0
+        let pid = target.pid
+        let launch = target.launch
         pollInFlight = true
         Task { [weak self] in
             let observation = await Task.detached(priority: .utility) {
-                Self.scan(pid: pid, launch: launch)
+                autoreleasepool { Self.scan(pid: pid, launch: launch) }
             }.value
             guard let self else { return }
             self.pollInFlight = false
             guard self.timer != nil else { return }
             self.receive(observation)
+            self.rescheduleTimerIfNeeded()
         }
     }
 

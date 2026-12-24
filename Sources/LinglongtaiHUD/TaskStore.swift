@@ -402,11 +402,62 @@ final class TaskStore: ObservableObject {
         var tracker: HookTurnTracker
     }
 
+    private final class HookTurnsCache: @unchecked Sendable {
+        struct Key: Equatable {
+            let path: String
+            let inode: UInt64
+            let size: Int64
+            let mtimeSec: Int
+            let mtimeNsec: Int
+        }
+        private let lock = NSLock()
+        private var key: Key?
+        private var states: [UUID: Bool] = [:]
+
+        func load(from url: URL) -> [UUID: Bool] {
+            var info = stat()
+            guard lstat(url.path, &info) == 0,
+                  (info.st_mode & S_IFMT) == S_IFREG,
+                  info.st_size > 0 else { return [:] }
+            let currentKey = Key(
+                path: url.path,
+                inode: info.st_ino,
+                size: Int64(info.st_size),
+                mtimeSec: info.st_mtimespec.tv_sec,
+                mtimeNsec: info.st_mtimespec.tv_nsec
+            )
+            lock.lock()
+            if key == currentKey {
+                let cached = states
+                lock.unlock()
+                return cached
+            }
+            lock.unlock()
+
+            let decoded: [UUID: Bool] = autoreleasepool {
+                guard let data = try? Data(contentsOf: url),
+                      let bridge = try? JSONDecoder().decode(BridgeSnapshot.self, from: data),
+                      bridge.version == 2 else { return [:] }
+                return bridge.tracker.terminalStates.mapValues(\.isTerminal)
+            }
+            lock.lock()
+            key = currentKey
+            states = decoded
+            lock.unlock()
+            return decoded
+        }
+    }
+
+    nonisolated private static let hookTurnsCache = HookTurnsCache()
+
     nonisolated private static func hookTerminalStates() -> [UUID: Bool] {
-        guard let data = try? Data(contentsOf: LinglongtaiPaths.hookTurns),
-              let bridge = try? JSONDecoder().decode(BridgeSnapshot.self, from: data),
-              bridge.version == 2 else { return [:] }
-        return bridge.tracker.terminalStates.mapValues(\.isTerminal)
+        hookTurnsCache.load(from: LinglongtaiPaths.hookTurns)
+    }
+
+    nonisolated private static func eventsFileSizeMatches(url: URL, offset: UInt64) -> Bool {
+        var info = stat()
+        guard lstat(url.path, &info) == 0, info.st_size >= 0 else { return true }
+        return UInt64(info.st_size) == offset
     }
 
     private func reconcileOngoingTasks(terminalStates: [UUID: Bool]) {
@@ -1368,8 +1419,17 @@ final class TaskStore: ObservableObject {
         let offset = eventOffset
         let url = LinglongtaiPaths.events
         Task { @MainActor [weak self] in
-            let result = await Task.detached(priority: .utility) {
-                (try? EventJournal.read(at: url, offset: offset), Self.hookTerminalStates())
+            let result = await Task.detached(priority: .utility) { () -> (EventJournal.Batch?, [UUID: Bool]) in
+                if Self.eventsFileSizeMatches(url: url, offset: offset) {
+                    return (nil, [:])
+                }
+                guard let batch = try? EventJournal.read(at: url, offset: offset) else {
+                    return (nil, [:])
+                }
+                guard batch.end > batch.start else {
+                    return (batch, [:])
+                }
+                return (batch, Self.hookTerminalStates())
             }.value
             guard let self else { return }
             let batch = result.0
