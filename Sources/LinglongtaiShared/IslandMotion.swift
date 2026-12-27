@@ -90,17 +90,22 @@ public struct IslandMotion: Sendable {
     public private(set) var frame = IslandMotionFrame()
     public private(set) var target: IslandPresentation = .collapsed
     private var metrics = IslandMetrics()
-    private var width = IslandSpring(184)
-    private var height = IslandSpring(32)
-    private var shoulder = IslandSpring(0)
-    private var radius = IslandSpring(8)
+    // Silky, unhurried liquid Dynamic Island choreography: width glides out
+    // slightly ahead (0.54s) while height unfolds gracefully behind (0.62s)
+    // with a soft cushioned settle; on collapse height lifts smoothly (0.36s)
+    // and width seals gently into the physical notch (0.42s).
+    private var width = IslandSpring(184, openResponse: 0.54, openDamping: 0.86, closeResponse: 0.42)
+    private var height = IslandSpring(32, openResponse: 0.62, openDamping: 0.86, closeResponse: 0.36)
+    private var shoulder = IslandSpring(0, openResponse: 0.58, openDamping: 0.87, closeResponse: 0.39)
+    private var radius = IslandSpring(8, openResponse: 0.58, openDamping: 0.87, closeResponse: 0.39)
     private var transitionElapsed = 0.0
     private var startingCompactOpacity = 0.0
     private var startingMediumOpacity = 0.0
     private var startingHeavyOpacity = 0.0
     private var startingApprovalOpacity = 0.0
     private var isContracting = false
-    private static let contentDuration = 0.18
+    private static let expandContentDuration = 0.34
+    private static let collapseContentDuration = 0.22
     private static let contentStates: [IslandPresentation] = [.compact, .medium, .approval, .heavy]
 
     public init() {}
@@ -114,7 +119,7 @@ public struct IslandMotion: Sendable {
             shoulder.snap(to: 0)
             radius.snap(to: min(9, home.height * 0.3))
             target = .collapsed
-            transitionElapsed = Self.contentDuration
+            transitionElapsed = Self.expandContentDuration
             startingCompactOpacity = 0
             startingMediumOpacity = 0
             startingHeavyOpacity = 0
@@ -168,11 +173,17 @@ public struct IslandMotion: Sendable {
         shoulder.advance(by: dt, reduceMotion: reduceMotion)
         radius.advance(by: dt, reduceMotion: reduceMotion)
 
-        transitionElapsed = reduceMotion ? Self.contentDuration : min(Self.contentDuration, transitionElapsed + dt)
-        let progress = Self.smoothstep(transitionElapsed / Self.contentDuration)
+        let duration = isContracting ? Self.collapseContentDuration : Self.expandContentDuration
+        transitionElapsed = reduceMotion ? duration : min(duration, transitionElapsed + dt)
+        let rawProgress = transitionElapsed / duration
+        let enterProgress = Self.smoothstep(rawProgress)
+        // Outgoing layers dissolve swiftly on contraction so text never lingers
+        // while the shell snaps home, while keeping compact<->medium crossfade seamless.
+        let exitProgress = isContracting ? Self.easeOutCubic(rawProgress) : enterProgress
         for state in Self.contentStates {
             let start = startingOpacity(for: state)
             let destination = state == target ? 1.0 : 0.0
+            let progress = destination > start ? enterProgress : exitProgress
             setOpacity(start + (destination - start) * progress, for: state)
         }
 
@@ -248,6 +259,12 @@ public struct IslandMotion: Sendable {
     private static func smoothstep(_ value: Double) -> Double {
         let value = max(0, min(1, value))
         return value * value * (3 - 2 * value)
+    }
+
+    private static func easeOutCubic(_ value: Double) -> Double {
+        let v = max(0, min(1, value))
+        let inv = 1 - v
+        return 1 - inv * inv * inv
     }
 
     private var geometryIsSettled: Bool {

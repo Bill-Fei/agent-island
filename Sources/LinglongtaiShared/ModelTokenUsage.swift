@@ -428,6 +428,11 @@ public struct TokenUsageRecord: Equatable, Sendable {
     public let timestamp: Date
     public let tokens: TokenCounts
     public let durationMs: Int?
+    public let reasoningOutput: Int64
+    public let ttftMs: Int?
+    /// Strictly in-memory session/conversation identifier for live session-share
+    /// computation on the Hover panel; never persisted to `DailyUsageRecord` JSON.
+    public let conversationID: String?
 
     public init(
         dedupeKey: String,
@@ -436,7 +441,10 @@ public struct TokenUsageRecord: Equatable, Sendable {
         modelID: String,
         timestamp: Date,
         tokens: TokenCounts,
-        durationMs: Int? = nil
+        durationMs: Int? = nil,
+        reasoningOutput: Int64 = 0,
+        ttftMs: Int? = nil,
+        conversationID: String? = nil
     ) {
         self.dedupeKey = dedupeKey
         self.source = source
@@ -445,5 +453,336 @@ public struct TokenUsageRecord: Equatable, Sendable {
         self.timestamp = timestamp
         self.tokens = tokens
         self.durationMs = durationMs
+        self.reasoningOutput = max(0, reasoningOutput)
+        self.ttftMs = ttftMs
+        self.conversationID = conversationID
+    }
+}
+
+/// Real local rate-limit quota window parsed from provider session logs (e.g. Codex
+/// `rate_limits.primary` / `secondary`). Never fabricated when unavailable.
+public struct AgentQuotaWindow: Codable, Equatable, Hashable, Sendable {
+    public let label: String
+    public let windowMinutes: Int
+    public let remainingPercent: Int
+    public let resetsAt: Date?
+
+    public init(label: String, windowMinutes: Int, remainingPercent: Int, resetsAt: Date?) {
+        self.label = label
+        self.windowMinutes = max(1, windowMinutes)
+        self.remainingPercent = min(100, max(0, remainingPercent))
+        self.resetsAt = resetsAt
+    }
+
+    public func isFresh(at now: Date) -> Bool {
+        if let resetsAt {
+            return resetsAt > now
+        }
+        return true
+    }
+
+    public func resetCountdownLabel(now: Date = Date()) -> String {
+        if remainingPercent >= 100 { return L("满额") }
+        guard let resetsAt else { return "" }
+        let diff = resetsAt.timeIntervalSince(now)
+        if diff <= 0 { return L("即将重置") }
+        let totalMinutes = max(1, Int(diff / 60))
+        if totalMinutes < 24 * 60 {
+            let hours = totalMinutes / 60
+            let mins = totalMinutes % 60
+            return LF("%lld:%02lld 后重置", hours, mins)
+        }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "E HH:mm"
+        return formatter.string(from: resetsAt)
+    }
+}
+
+public struct AgentQuotaSnapshot: Codable, Equatable, Hashable, Sendable {
+    public let attribution: UsageAttribution
+    public let primary: AgentQuotaWindow?
+    public let secondary: AgentQuotaWindow?
+    public let observedAt: Date
+
+    public init(
+        attribution: UsageAttribution,
+        primary: AgentQuotaWindow?,
+        secondary: AgentQuotaWindow?,
+        observedAt: Date
+    ) {
+        self.attribution = attribution
+        self.primary = primary
+        self.secondary = secondary
+        self.observedAt = observedAt
+    }
+
+    public func hasUsableWindow(at now: Date) -> Bool {
+        // Stale observations older than 6 hours without a future reset timestamp are ignored.
+        if now.timeIntervalSince(observedAt) > 6 * 3600 {
+            let pFresh = primary?.resetsAt.map { $0 > now } ?? false
+            let sFresh = secondary?.resetsAt.map { $0 > now } ?? false
+            return pFresh || sFresh
+        }
+        return (primary?.isFresh(at: now) ?? false) || (secondary?.isFresh(at: now) ?? false)
+    }
+}
+
+/// Live in-memory telemetry aggregate for one Agent (or global) used by the
+/// redesigned Hover right pane. Derived strictly from deduplicated real records.
+public struct AgentLiveTelemetry: Equatable, Sendable {
+    public struct HourlyPoint: Equatable, Identifiable, Sendable {
+        public let hour: Int
+        public let cacheTokens: Int64
+        public let freshTokens: Int64
+        public let requests: Int
+        public let cacheHitRate: Double?
+        public let workSeconds: Int
+
+        public var id: Int { hour }
+        public var totalTokens: Int64 { cacheTokens + freshTokens }
+        public var hourLabel: String { String(format: "%02d:00", hour) }
+
+        public init(
+            hour: Int,
+            cacheTokens: Int64,
+            freshTokens: Int64,
+            requests: Int,
+            cacheHitRate: Double?,
+            workSeconds: Int = 0
+        ) {
+            self.hour = hour
+            self.cacheTokens = max(0, cacheTokens)
+            self.freshTokens = max(0, freshTokens)
+            self.requests = max(0, requests)
+            self.cacheHitRate = cacheHitRate
+            self.workSeconds = max(0, workSeconds)
+        }
+    }
+
+    public let attribution: UsageAttribution
+    public let todayCounts: TokenCounts
+    public let yesterdayTotal: Int64?
+    public let cacheHitRate: Double?
+    public let yesterdayCacheHitRate: Double?
+    public let reasoningOutput: Int64
+    public let tokensPerSecond: Double?
+    public let avgTTFTSeconds: Double?
+    public let requestsToday: Int
+    public let workSecondsToday: Int
+    public let turnsToday: Int
+    public let hourly: [HourlyPoint]
+    public let tokensByConversationID: [String: Int64]
+
+    public var hasTokenTelemetry: Bool { todayCounts.total > 0 || !hourly.allSatisfy { $0.totalTokens == 0 } }
+
+    /// Day-over-day delta percentage vs yesterday (nil when yesterday had zero tokens).
+    public var totalDeltaPercent: Double? {
+        guard let yesterdayTotal, yesterdayTotal > 0, todayCounts.total > 0 else { return nil }
+        return (Double(todayCounts.total - yesterdayTotal) / Double(yesterdayTotal)) * 100.0
+    }
+
+    /// Cache hit rate percentage-point change vs yesterday.
+    public var cacheHitDeltaPoints: Double? {
+        guard let current = cacheHitRate, let prev = yesterdayCacheHitRate else { return nil }
+        return (current - prev) * 100.0
+    }
+
+    /// Share of output tokens spent on reasoning/thinking when real reasoning counts exist.
+    public var reasoningShare: Double? {
+        guard reasoningOutput > 0, todayCounts.output > 0 else { return nil }
+        return min(1.0, Double(reasoningOutput) / Double(todayCounts.output))
+    }
+
+    public func conversationShare(for conversationID: String?) -> Double? {
+        guard let conversationID, !conversationID.isEmpty,
+              todayCounts.total > 0,
+              let convTokens = tokensByConversationID[conversationID],
+              convTokens > 0 else { return nil }
+        return min(1.0, Double(convTokens) / Double(todayCounts.total))
+    }
+
+    public init(
+        attribution: UsageAttribution,
+        todayCounts: TokenCounts = .zero,
+        yesterdayTotal: Int64? = nil,
+        cacheHitRate: Double? = nil,
+        yesterdayCacheHitRate: Double? = nil,
+        reasoningOutput: Int64 = 0,
+        tokensPerSecond: Double? = nil,
+        avgTTFTSeconds: Double? = nil,
+        requestsToday: Int = 0,
+        workSecondsToday: Int = 0,
+        turnsToday: Int = 0,
+        hourly: [HourlyPoint] = [],
+        tokensByConversationID: [String: Int64] = [:]
+    ) {
+        self.attribution = attribution
+        self.todayCounts = todayCounts
+        self.yesterdayTotal = yesterdayTotal
+        self.cacheHitRate = cacheHitRate
+        self.yesterdayCacheHitRate = yesterdayCacheHitRate
+        self.reasoningOutput = max(0, reasoningOutput)
+        self.tokensPerSecond = tokensPerSecond
+        self.avgTTFTSeconds = avgTTFTSeconds
+        self.requestsToday = max(0, requestsToday)
+        self.workSecondsToday = max(0, workSecondsToday)
+        self.turnsToday = max(0, turnsToday)
+        self.hourly = hourly
+        self.tokensByConversationID = tokensByConversationID
+    }
+
+    public static func buildByAttribution(
+        todayRecords: [TokenUsageRecord],
+        todayDailyRecord: DailyUsageRecord?,
+        yesterdayDailyRecord: DailyUsageRecord?,
+        calendar: Calendar = .autoupdatingCurrent
+    ) -> [UsageAttribution: AgentLiveTelemetry] {
+        let grouped = Dictionary(grouping: todayRecords, by: \.attribution)
+        var yesterdayTotals: [UsageAttribution: Int64] = [:]
+        var yesterdayCacheDenom: [UsageAttribution: Int64] = [:]
+        var yesterdayCacheRead: [UsageAttribution: Int64] = [:]
+        if let yesterday = yesterdayDailyRecord {
+            for item in yesterday.tokens.byModel {
+                let attr = UsageAttribution(rawValue: item.attribution) ?? .custom
+                yesterdayTotals[attr, default: 0] += item.total
+                yesterdayCacheRead[attr, default: 0] += item.cacheRead
+                yesterdayCacheDenom[attr, default: 0] += item.input + item.cacheRead + item.cacheWrite
+            }
+        }
+
+        var attributions = Set(grouped.keys)
+        if let today = todayDailyRecord {
+            for key in today.workDuration.byAgent.keys {
+                if let attr = UsageAttribution(rawValue: key) { attributions.insert(attr) }
+            }
+            for key in today.turns.byAgent.keys {
+                if let attr = UsageAttribution(rawValue: key) { attributions.insert(attr) }
+            }
+            for item in today.tokens.byModel {
+                if let attr = UsageAttribution(rawValue: item.attribution) { attributions.insert(attr) }
+            }
+        }
+
+        var out: [UsageAttribution: AgentLiveTelemetry] = [:]
+        for attr in attributions {
+            let recs = grouped[attr] ?? []
+            var counts = TokenCounts.zero
+            var reasoning: Int64 = 0
+            var speedOutTokens: Int64 = 0
+            var speedDurationMs: Int64 = 0
+            var ttftSumMs: Int64 = 0
+            var ttftCount = 0
+            var convMap: [String: Int64] = [:]
+
+            struct HourAcc {
+                var cache: Int64 = 0
+                var fresh: Int64 = 0
+                var input: Int64 = 0
+                var cacheWrite: Int64 = 0
+                var requests: Int = 0
+            }
+            var hourMap: [Int: HourAcc] = [:]
+
+            for r in recs {
+                counts += r.tokens
+                reasoning += r.reasoningOutput
+                if let ms = r.durationMs, ms >= 50, r.tokens.output > 0 {
+                    speedOutTokens += r.tokens.output
+                    speedDurationMs += Int64(ms)
+                }
+                if let ttft = r.ttftMs, ttft > 0 {
+                    ttftSumMs += Int64(ttft)
+                    ttftCount += 1
+                }
+                if let cid = r.conversationID, !cid.isEmpty {
+                    convMap[cid, default: 0] += r.tokens.total
+                }
+                let h = calendar.component(.hour, from: r.timestamp)
+                var acc = hourMap[h] ?? HourAcc()
+                acc.cache += r.tokens.cacheRead
+                acc.fresh += r.tokens.input + r.tokens.output + r.tokens.cacheWrite
+                acc.input += r.tokens.input
+                acc.cacheWrite += r.tokens.cacheWrite
+                acc.requests += 1
+                hourMap[h] = acc
+            }
+
+            // Fallback to persisted todayDailyRecord when raw records aren't hydrated yet (e.g., cold start / demo).
+            if recs.isEmpty, let today = todayDailyRecord {
+                for item in today.tokens.byModel where item.attribution == attr.rawValue {
+                    counts += item.counts
+                }
+                for h in today.tokens.byHour {
+                    let agentTokens = h.byAgent?[attr.rawValue] ?? 0
+                    if agentTokens > 0 {
+                        let cacheRatio = counts.total > 0 ? Double(counts.cacheRead) / Double(counts.total) : 0
+                        let estCache = Int64((Double(agentTokens) * cacheRatio).rounded())
+                        let estFresh = max(0, agentTokens - estCache)
+                        hourMap[h.hour] = HourAcc(
+                            cache: estCache,
+                            fresh: estFresh,
+                            input: estFresh,
+                            cacheWrite: 0,
+                            requests: max(1, h.requests)
+                        )
+                    }
+                }
+            }
+
+            let cacheDenom = counts.input + counts.cacheRead + counts.cacheWrite
+            let hitRate: Double? = cacheDenom > 0 ? Double(counts.cacheRead) / Double(cacheDenom) : nil
+            let prevDenom = yesterdayCacheDenom[attr] ?? 0
+            let prevHitRate: Double? = prevDenom > 0 ? Double(yesterdayCacheRead[attr] ?? 0) / Double(prevDenom) : nil
+            let tokPerSec: Double? = speedDurationMs >= 200 ? (Double(speedOutTokens) / (Double(speedDurationMs) / 1000.0)) : nil
+            let avgTTFT: Double? = ttftCount > 0 ? (Double(ttftSumMs) / Double(ttftCount) / 1000.0) : nil
+
+            let workSecByHour: [Int: Int] = {
+                guard let today = todayDailyRecord else { return [:] }
+                var map: [Int: Int] = [:]
+                for h in today.tokens.byHour where h.workSeconds > 0 {
+                    map[h.hour] = h.workSeconds
+                }
+                return map
+            }()
+
+            let activeHours = Set(hourMap.keys).sorted()
+            let hourlyPoints: [HourlyPoint] = activeHours.map { h in
+                let acc = hourMap[h] ?? HourAcc()
+                let denom = acc.input + acc.cache + acc.cacheWrite
+                let rate: Double? = denom > 0 ? Double(acc.cache) / Double(denom) : nil
+                return HourlyPoint(
+                    hour: h,
+                    cacheTokens: acc.cache,
+                    freshTokens: acc.fresh,
+                    requests: acc.requests,
+                    cacheHitRate: rate,
+                    workSeconds: workSecByHour[h] ?? 0
+                )
+            }
+
+            let workSec = todayDailyRecord?.workDuration.byAgent[attr.rawValue] ?? 0
+            let turns = todayDailyRecord?.turns.byAgent[attr.rawValue] ?? 0
+            let reqCount = recs.isEmpty
+                ? (todayDailyRecord?.tokens.byModel.filter { $0.attribution == attr.rawValue }.reduce(0) { $0 + $1.requests } ?? 0)
+                : recs.count
+
+            out[attr] = AgentLiveTelemetry(
+                attribution: attr,
+                todayCounts: counts,
+                yesterdayTotal: yesterdayTotals[attr],
+                cacheHitRate: hitRate,
+                yesterdayCacheHitRate: prevHitRate,
+                reasoningOutput: reasoning,
+                tokensPerSecond: tokPerSec,
+                avgTTFTSeconds: avgTTFT,
+                requestsToday: reqCount,
+                workSecondsToday: workSec,
+                turnsToday: turns,
+                hourly: hourlyPoints,
+                tokensByConversationID: convMap
+            )
+        }
+        return out
     }
 }

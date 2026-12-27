@@ -10,6 +10,10 @@ final class UsageDashboardStore: ObservableObject {
     static let shared = UsageDashboardStore()
 
     @Published private(set) var dailyRecords: [DailyUsageRecord] = []
+    @Published private(set) var liveTelemetryByAttribution: [UsageAttribution: AgentLiveTelemetry] = [:]
+    @Published private(set) var quotasByAttribution: [UsageAttribution: AgentQuotaSnapshot] = [:]
+    @Published private(set) var diagnosisReport: UsageDiagnosisReport?
+    @Published private(set) var isDiagnosing = false
     @Published private(set) var isScanning = false
     @Published private(set) var lastScannedAt: Date?
     @Published private(set) var deduplicatedCount = 0
@@ -36,6 +40,7 @@ final class UsageDashboardStore: ObservableObject {
     private var refreshGeneration: UInt64 = 0
     private var syncGeneration: UInt64 = 0
     private var verifyGeneration: UInt64 = 0
+    private var diagnosisGeneration: UInt64 = 0
     private var lastAutoSyncAttempt = Date.distantPast
     private var hasCompletedBackfill = false
     private let isQAEmpty: Bool
@@ -63,12 +68,19 @@ final class UsageDashboardStore: ObservableObject {
         }
         if isQADemo {
             dailyRecords = Self.makeDemoRecords()
+            liveTelemetryByAttribution = Self.makeDemoLiveTelemetry(from: dailyRecords)
+            quotasByAttribution = Self.makeDemoQuotas()
             lastScannedAt = Date()
             return
         }
 
         // Hydrate immediately from persisted local daily JSONs for instant startup.
         dailyRecords = ledgerStore.loadAllDailyRecords()
+        liveTelemetryByAttribution = AgentLiveTelemetry.buildByAttribution(
+            todayRecords: [],
+            todayDailyRecord: todayRecord,
+            yesterdayDailyRecord: yesterdayRecord
+        )
         hasStoredPAT = GitHubKeychainStore.readToken() != nil
         detectGHLoginAsync()
         // Fast Phase 1 (recent 7 days) gives sub-second startup; Phase 2 fills 35d history gently.
@@ -99,12 +111,69 @@ final class UsageDashboardStore: ObservableObject {
         DailyUsageAggregator.dayKey(for: Date())
     }
 
+    var yesterdayKey: String {
+        let cal = Calendar.autoupdatingCurrent
+        let yday = cal.date(byAdding: .day, value: -1, to: Date()) ?? Date().addingTimeInterval(-86_400)
+        return DailyUsageAggregator.dayKey(for: yday, calendar: cal)
+    }
+
     var todayRecord: DailyUsageRecord? {
         dailyRecords.first { $0.date == todayKey }
     }
 
+    var yesterdayRecord: DailyUsageRecord? {
+        dailyRecords.first { $0.date == yesterdayKey }
+    }
+
     var todayTokens: TokenCounts {
         todayRecord?.tokens.counts ?? .zero
+    }
+
+    var todayTokenDeltaPercent: Double? {
+        guard let prev = yesterdayRecord?.tokens.total, prev > 0, todayTokens.total > 0 else { return nil }
+        return (Double(todayTokens.total - prev) / Double(prev)) * 100.0
+    }
+
+    func liveTelemetry(for kind: AgentKind) -> AgentLiveTelemetry {
+        let attr = UsageAttribution.from(kind)
+        return liveTelemetryByAttribution[attr] ?? AgentLiveTelemetry(
+            attribution: attr,
+            workSecondsToday: todayRecord?.workDuration.byAgent[kind.rawValue] ?? 0,
+            turnsToday: todayRecord?.turns.byAgent[kind.rawValue] ?? 0
+        )
+    }
+
+    func quota(for kind: AgentKind, now: Date = Date()) -> AgentQuotaSnapshot? {
+        let attr = UsageAttribution.from(kind)
+        guard let snap = quotasByAttribution[attr], snap.hasUsableWindow(at: now) else { return nil }
+        return snap
+    }
+
+    func generateDiagnosis(records: [DailyUsageRecord], rangeLabel: String, byAgent: Bool) {
+        diagnosisGeneration &+= 1
+        let token = diagnosisGeneration
+        isDiagnosing = true
+        Task {
+            let report = await OnDeviceDiagnosisService.diagnose(
+                records: records,
+                rangeLabel: rangeLabel,
+                byAgent: byAgent
+            )
+            guard self.diagnosisGeneration == token else { return }
+            self.diagnosisReport = report
+            self.isDiagnosing = false
+        }
+    }
+
+    func clearDiagnosis() {
+        diagnosisGeneration &+= 1
+        isDiagnosing = false
+        diagnosisReport = nil
+    }
+
+    func setPreviewDiagnosisReport(_ report: UsageDiagnosisReport) {
+        diagnosisReport = report
+        isDiagnosing = false
     }
 
     struct AttributionTokenShare: Identifiable, Equatable {
@@ -179,7 +248,7 @@ final class UsageDashboardStore: ObservableObject {
 
         Task {
             let outcome = await Task.detached(priority: .utility) {
-                () -> (ModelTokenUsageScanner, HookEventLedgerState, String, String, [DailyUsageRecord]?, [String], Int, Int) in
+                () -> (ModelTokenUsageScanner, HookEventLedgerState, String, String, [DailyUsageRecord]?, [String], Int, Int, [UsageAttribution: AgentLiveTelemetry]?, [UsageAttribution: AgentQuotaSnapshot]?) in
                 var sc = currentScanner
                 var hookLedger = currentHookLedger
                 let hookChanged = hookLedger.ingest(eventsURL: eventsURL)
@@ -194,7 +263,7 @@ final class UsageDashboardStore: ObservableObject {
                     persistImmediately: windowDays == nil
                 )
                 if scanResult.unchangedSinceLastScan {
-                    return (sc, hookLedger, localFingerprint, currentDayKey, nil, [], scanResult.scannedFileCount, scanResult.deduplicatedCount)
+                    return (sc, hookLedger, localFingerprint, currentDayKey, nil, [], scanResult.scannedFileCount, scanResult.deduplicatedCount, nil, nil)
                 }
 
                 let cutoff = Calendar.autoupdatingCurrent.date(byAdding: .day, value: -90, to: now)
@@ -215,7 +284,27 @@ final class UsageDashboardStore: ObservableObject {
                 )
                 let changedDates = (try? store.saveMerged(freshByDay, now: now)) ?? []
                 let allRecords = store.loadAllDailyRecords()
-                return (sc, hookLedger, localFingerprint, currentDayKey, allRecords, changedDates, scanResult.scannedFileCount, scanResult.deduplicatedCount)
+
+                let cal = Calendar.autoupdatingCurrent
+                let todayStart = cal.startOfDay(for: now)
+                let todayRaw = scanResult.records.filter { $0.timestamp >= todayStart && $0.timestamp <= now.addingTimeInterval(300) }
+                let yesterdayKey = DailyUsageAggregator.dayKey(
+                    for: cal.date(byAdding: .day, value: -1, to: now) ?? now.addingTimeInterval(-86_400),
+                    calendar: cal
+                )
+                let todayRec = allRecords.first { $0.date == currentDayKey }
+                let yesterdayRec = allRecords.first { $0.date == yesterdayKey }
+                let liveMap = AgentLiveTelemetry.buildByAttribution(
+                    todayRecords: todayRaw,
+                    todayDailyRecord: todayRec,
+                    yesterdayDailyRecord: yesterdayRec,
+                    calendar: cal
+                )
+                var quotaMap: [UsageAttribution: AgentQuotaSnapshot] = [:]
+                for q in scanResult.quotas where q.hasUsableWindow(at: now) {
+                    quotaMap[q.attribution] = q
+                }
+                return (sc, hookLedger, localFingerprint, currentDayKey, allRecords, changedDates, scanResult.scannedFileCount, scanResult.deduplicatedCount, liveMap, quotaMap)
             }.value
 
             guard self.refreshGeneration == generation else { return }
@@ -225,6 +314,12 @@ final class UsageDashboardStore: ObservableObject {
             self.lastBuiltDayKey = outcome.3
             if let refreshedRecords = outcome.4 {
                 self.dailyRecords = refreshedRecords
+            }
+            if let liveMap = outcome.8 {
+                self.liveTelemetryByAttribution = liveMap
+            }
+            if let quotaMap = outcome.9 {
+                self.quotasByAttribution = quotaMap
             }
             self.scannedFileCount = outcome.6
             self.deduplicatedCount = outcome.7
@@ -604,5 +699,92 @@ final class UsageDashboardStore: ObservableObject {
             ))
         }
         return result
+    }
+
+    private static func makeDemoLiveTelemetry(from records: [DailyUsageRecord]) -> [UsageAttribution: AgentLiveTelemetry] {
+        let today = records.first
+        let yesterday = records.count > 1 ? records[1] : nil
+        var base = AgentLiveTelemetry.buildByAttribution(
+            todayRecords: [],
+            todayDailyRecord: today,
+            yesterdayDailyRecord: yesterday
+        )
+        // Enrich demo preview with realistic hourly breakdowns, thinking share, and speed.
+        let agyHours: [AgentLiveTelemetry.HourlyPoint] = [
+            .init(hour: 8, cacheTokens: 320_000, freshTokens: 90_000, requests: 6, cacheHitRate: 0.78, workSeconds: 320),
+            .init(hour: 9, cacheTokens: 780_000, freshTokens: 130_000, requests: 12, cacheHitRate: 0.86, workSeconds: 540),
+            .init(hour: 10, cacheTokens: 1_120_000, freshTokens: 100_000, requests: 18, cacheHitRate: 0.92, workSeconds: 680)
+        ]
+        base[.antigravity] = AgentLiveTelemetry(
+            attribution: .antigravity,
+            todayCounts: TokenCounts(input: 210_000, output: 110_000, cacheRead: 2_220_000, cacheWrite: 0),
+            yesterdayTotal: 1_920_000,
+            cacheHitRate: 0.914,
+            yesterdayCacheHitRate: 0.805,
+            reasoningOutput: 52_000,
+            tokensPerSecond: 148,
+            avgTTFTSeconds: 18.4,
+            requestsToday: 36,
+            workSecondsToday: 2170,
+            turnsToday: 9,
+            hourly: agyHours,
+            tokensByConversationID: ["demo-agy-1": 965_000]
+        )
+        let claudeHours: [AgentLiveTelemetry.HourlyPoint] = [
+            .init(hour: 9, cacheTokens: 1_950_000, freshTokens: 480_000, requests: 16, cacheHitRate: 0.80, workSeconds: 900),
+            .init(hour: 10, cacheTokens: 2_820_000, freshTokens: 610_000, requests: 24, cacheHitRate: 0.82, workSeconds: 1260),
+            .init(hour: 11, cacheTokens: 1_240_000, freshTokens: 320_000, requests: 11, cacheHitRate: 0.79, workSeconds: 780)
+        ]
+        base[.claude] = AgentLiveTelemetry(
+            attribution: .claude,
+            todayCounts: TokenCounts(input: 530_000, output: 265_000, cacheRead: 6_010_000, cacheWrite: 615_000),
+            yesterdayTotal: 8_420_000,
+            cacheHitRate: 0.84,
+            yesterdayCacheHitRate: 0.79,
+            reasoningOutput: 68_000,
+            tokensPerSecond: 96,
+            avgTTFTSeconds: 2.3,
+            requestsToday: 51,
+            workSecondsToday: 3240,
+            turnsToday: 15,
+            hourly: claudeHours
+        )
+        let codexHours: [AgentLiveTelemetry.HourlyPoint] = [
+            .init(hour: 9, cacheTokens: 1_180_000, freshTokens: 290_000, requests: 12, cacheHitRate: 0.80, workSeconds: 720),
+            .init(hour: 10, cacheTokens: 1_840_000, freshTokens: 370_000, requests: 19, cacheHitRate: 0.83, workSeconds: 1080)
+        ]
+        base[.codex] = AgentLiveTelemetry(
+            attribution: .codex,
+            todayCounts: TokenCounts(input: 460_000, output: 230_000, cacheRead: 2_990_000, cacheWrite: 0),
+            yesterdayTotal: 3_120_000,
+            cacheHitRate: 0.866,
+            yesterdayCacheHitRate: 0.81,
+            reasoningOutput: 84_000,
+            tokensPerSecond: 132,
+            avgTTFTSeconds: 4.1,
+            requestsToday: 31,
+            workSecondsToday: 2160,
+            turnsToday: 10,
+            hourly: codexHours
+        )
+        return base
+    }
+
+    private static func makeDemoQuotas() -> [UsageAttribution: AgentQuotaSnapshot] {
+        let now = Date()
+        return [
+            .antigravity: AgentQuotaSnapshot(
+                attribution: .antigravity,
+                primary: AgentQuotaWindow(label: "5h", windowMinutes: 300, remainingPercent: 85, resetsAt: now.addingTimeInterval(4 * 3600 + 14 * 60)),
+                secondary: AgentQuotaWindow(label: "7 天", windowMinutes: 10080, remainingPercent: 96, resetsAt: now.addingTimeInterval(3 * 86400)),
+                observedAt: now
+            ),
+            .codex: AgentQuotaSnapshot(
+                attribution: .codex,
+                primary: AgentQuotaWindow(label: "5h", windowMinutes: 300, remainingPercent: 92, resetsAt: now.addingTimeInterval(3 * 3600 + 40 * 60)),
+                secondary: AgentQuotaWindow(label: "7 天", windowMinutes: 10080, remainingPercent: 88, resetsAt: now.addingTimeInterval(4 * 86400)),
+                observedAt: now
+            )
+        ]
     }
 }

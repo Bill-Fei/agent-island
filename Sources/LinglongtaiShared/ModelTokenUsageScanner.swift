@@ -80,6 +80,7 @@ public struct ModelTokenUsageScanner: Sendable {
         public var records: [TokenUsageRecord]
         public var localSpans: [ObservedActivitySpan]
         public var localTurnDates: [(agent: AgentKind, date: Date)]
+        public var quotas: [AgentQuotaSnapshot]
         public var scannedFileCount: Int
         public var parsedFileCount: Int
         public var deduplicatedCount: Int
@@ -89,6 +90,7 @@ public struct ModelTokenUsageScanner: Sendable {
             records: [TokenUsageRecord] = [],
             localSpans: [ObservedActivitySpan] = [],
             localTurnDates: [(agent: AgentKind, date: Date)] = [],
+            quotas: [AgentQuotaSnapshot] = [],
             scannedFileCount: Int = 0,
             parsedFileCount: Int = 0,
             deduplicatedCount: Int = 0,
@@ -97,6 +99,7 @@ public struct ModelTokenUsageScanner: Sendable {
             self.records = records
             self.localSpans = localSpans
             self.localTurnDates = localTurnDates
+            self.quotas = quotas
             self.scannedFileCount = scannedFileCount
             self.parsedFileCount = parsedFileCount
             self.deduplicatedCount = deduplicatedCount
@@ -122,12 +125,18 @@ public struct ModelTokenUsageScanner: Sendable {
         let cr: Int64
         let cw: Int64
         let ms: Int?
+        let ro: Int64?
+        let ttft: Int?
+        let cid: String?
 
         init(_ r: TokenUsageRecord) {
             k = r.dedupeKey; src = r.source; attr = r.attribution; m = r.modelID
             ts = r.timestamp.timeIntervalSince1970
             i = r.tokens.input; o = r.tokens.output; cr = r.tokens.cacheRead; cw = r.tokens.cacheWrite
             ms = r.durationMs
+            ro = r.reasoningOutput > 0 ? r.reasoningOutput : nil
+            ttft = r.ttftMs
+            cid = r.conversationID
         }
 
         func toRecord() -> TokenUsageRecord {
@@ -138,7 +147,10 @@ public struct ModelTokenUsageScanner: Sendable {
                 modelID: m,
                 timestamp: Date(timeIntervalSince1970: ts),
                 tokens: TokenCounts(input: i, output: o, cacheRead: cr, cacheWrite: cw),
-                durationMs: ms
+                durationMs: ms,
+                reasoningOutput: ro ?? 0,
+                ttftMs: ttft,
+                conversationID: cid
             )
         }
     }
@@ -148,6 +160,7 @@ public struct ModelTokenUsageScanner: Sendable {
         let records: [CachedRecord]
         let spans: [ObservedActivitySpan]
         let turnDates: [TurnStamp]
+        let quotas: [AgentQuotaSnapshot]?
     }
 
     private struct PersistedCache: Codable, Sendable {
@@ -174,7 +187,7 @@ public struct ModelTokenUsageScanner: Sendable {
             let loaded: PersistedCache? = autoreleasepool {
                 guard let data = try? Data(contentsOf: stateURL),
                       let parsed = try? JSONDecoder().decode(PersistedCache.self, from: data),
-                      parsed.version == 1 else { return nil }
+                      parsed.version == 2 else { return nil }
                 return parsed
             }
             if let loaded {
@@ -192,7 +205,7 @@ public struct ModelTokenUsageScanner: Sendable {
         autoreleasepool {
             do {
                 try FileManager.default.createDirectory(at: stateURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-                let data = try JSONEncoder().encode(PersistedCache(version: 1, files: cache))
+                let data = try JSONEncoder().encode(PersistedCache(version: 2, files: cache))
                 try data.write(to: stateURL, options: .atomic)
                 try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: stateURL.path)
                 cacheDirty = false
@@ -221,7 +234,7 @@ public struct ModelTokenUsageScanner: Sendable {
         var fileCount = 0
         var parsedCount = 0
 
-        func ingest(url: URL, parser: (URL) -> ([TokenUsageRecord], [ObservedActivitySpan], [(AgentKind, Date)])) {
+        func ingest(url: URL, parser: (URL) -> ([TokenUsageRecord], [ObservedActivitySpan], [(AgentKind, Date)], [AgentQuotaSnapshot])) {
             guard let fp = Self.safeFingerprint(of: url) else { return }
             let key = IdentityDigest.digest(namespace: "scan-path-v1", components: [url.path])
             if liveKeys.insert(key).inserted {
@@ -244,7 +257,8 @@ public struct ModelTokenUsageScanner: Sendable {
                     fingerprint: fp,
                     records: filteredRecords.map(CachedRecord.init),
                     spans: filteredSpans,
-                    turnDates: filteredTurns.map { TurnStamp(agent: $0.0, date: $0.1) }
+                    turnDates: filteredTurns.map { TurnStamp(agent: $0.0, date: $0.1) },
+                    quotas: parsed.3.isEmpty ? nil : parsed.3
                 )
                 cacheDirty = true
                 dirtyFileUpdates += 1
@@ -254,7 +268,7 @@ public struct ModelTokenUsageScanner: Sendable {
         // 1. Magpie router (`usage.jsonl` + `usage-archive/*.jsonl.gz`)
         let magpieMain = roots.magpieDirectory.appendingPathComponent("usage.jsonl")
         if FileManager.default.fileExists(atPath: magpieMain.path) {
-            ingest(url: magpieMain) { (Self.parseMagpieJSONL(url: $0), [], []) }
+            ingest(url: magpieMain) { (Self.parseMagpieJSONL(url: $0), [], [], []) }
         }
         let magpieArchive = roots.magpieDirectory.appendingPathComponent("usage-archive", isDirectory: true)
         if let archiveFiles = try? FileManager.default.contentsOfDirectory(
@@ -264,18 +278,21 @@ public struct ModelTokenUsageScanner: Sendable {
             for file in archiveFiles where file.lastPathComponent.hasSuffix(".jsonl.gz") {
                 if let mtime = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
                    mtime < cutoff { continue }
-                ingest(url: file) { (Self.parseMagpieGzipJSONL(url: $0), [], []) }
+                ingest(url: file) { (Self.parseMagpieGzipJSONL(url: $0), [], [], []) }
             }
         }
 
         // 2. Claude Code (`~/.claude/projects/*/*.jsonl` + subagents)
         for file in Self.discoverFiles(in: roots.claudeProjectsDirectory, suffix: ".jsonl", modifiedAfter: cutoff, limit: 2500) {
-            ingest(url: file) { (Self.parseClaudeJSONL(url: $0), [], []) }
+            ingest(url: file) { (Self.parseClaudeJSONL(url: $0), [], [], []) }
         }
 
         // 3. Codex (`~/.codex/sessions/**/rollout-*.jsonl`)
         for file in Self.discoverFiles(in: roots.codexSessionsDirectory, prefix: "rollout-", suffix: ".jsonl", modifiedAfter: cutoff, limit: 1024) {
-            ingest(url: file) { (Self.parseCodexRollout(url: $0), [], []) }
+            ingest(url: file) {
+                let parsed = Self.parseCodexRolloutWithQuota(url: $0)
+                return (parsed.records, [], [], parsed.quota.map { [$0] } ?? [])
+            }
         }
 
         // 4. Antigravity (`~/.gemini/antigravity*/brain/*/.system_generated/logs/transcript.jsonl`)
@@ -291,7 +308,10 @@ public struct ModelTokenUsageScanner: Sendable {
                 let transcript = folder.appendingPathComponent(".system_generated/logs/transcript.jsonl")
                 guard let mtime = (try? transcript.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
                       mtime >= cutoff else { continue }
-                ingest(url: transcript) { Self.parseAntigravityTranscript(url: $0, conversationID: folder.lastPathComponent) }
+                ingest(url: transcript) {
+                    let parsed = Self.parseAntigravityTranscript(url: $0, conversationID: folder.lastPathComponent)
+                    return (parsed.0, parsed.1, parsed.2, [])
+                }
             }
         }
 
@@ -301,7 +321,7 @@ public struct ModelTokenUsageScanner: Sendable {
                mtime < cutoff { continue }
             ingest(url: blobURL) {
                 let parsed = Self.parseGrokBotActivitySpans(url: $0)
-                return ([], parsed.spans, parsed.turns)
+                return ([], parsed.spans, parsed.turns, [])
             }
         }
 
@@ -338,11 +358,19 @@ public struct ModelTokenUsageScanner: Sendable {
         var rawRecords: [TokenUsageRecord] = []
         var spans: [ObservedActivitySpan] = []
         var turnDates: [(agent: AgentKind, date: Date)] = []
+        var latestQuotaByAttr: [UsageAttribution: AgentQuotaSnapshot] = [:]
         for key in liveKeyOrder {
             guard let entry = cache[key] else { continue }
             for rec in entry.records { rawRecords.append(rec.toRecord()) }
             spans.append(contentsOf: entry.spans)
             for turn in entry.turnDates { turnDates.append((turn.agent, turn.date)) }
+            for q in entry.quotas ?? [] where q.hasUsableWindow(at: now) {
+                if let prev = latestQuotaByAttr[q.attribution] {
+                    if q.observedAt > prev.observedAt { latestQuotaByAttr[q.attribution] = q }
+                } else {
+                    latestQuotaByAttr[q.attribution] = q
+                }
+            }
         }
 
         let (merged, deduped) = Self.deduplicate(rawRecords)
@@ -353,6 +381,7 @@ public struct ModelTokenUsageScanner: Sendable {
             records: merged,
             localSpans: spans,
             localTurnDates: turnDates,
+            quotas: Array(latestQuotaByAttr.values),
             scannedFileCount: fileCount,
             parsedFileCount: parsedCount,
             deduplicatedCount: deduped,
@@ -473,6 +502,7 @@ public struct ModelTokenUsageScanner: Sendable {
                 dedupeKey = "magpie:\(rawTime):\(routeID):\(lineNumber)"
             }
             let ms = (obj["ms"] as? NSNumber)?.intValue
+            let ttft = (obj["ttft_ms"] as? NSNumber)?.intValue
             return TokenUsageRecord(
                 dedupeKey: dedupeKey,
                 source: .magpie,
@@ -480,7 +510,8 @@ public struct ModelTokenUsageScanner: Sendable {
                 modelID: rawModel,
                 timestamp: timestamp,
                 tokens: counts,
-                durationMs: ms.map { max(0, min($0, 1_800_000)) }
+                durationMs: ms.map { max(0, min($0, 1_800_000)) },
+                ttftMs: ttft.map { max(0, min($0, 600_000)) }
             )
         }
     }
@@ -488,6 +519,7 @@ public struct ModelTokenUsageScanner: Sendable {
     // MARK: - Claude Code Streaming Parser (handles 600+ MB transcripts in O(1) RAM)
 
     public static func parseClaudeJSONL(url: URL) -> [TokenUsageRecord] {
+        let fileStem = url.deletingPathExtension().lastPathComponent
         let fileDigest = IdentityDigest.digest(namespace: "claude-file-v1", components: [url.lastPathComponent])
         let usageMarker = Data(#""usage""#.utf8)
         let inputMarker = Data(#""input_tokens""#.utf8)
@@ -500,7 +532,7 @@ public struct ModelTokenUsageScanner: Sendable {
             rowIndex += 1
             guard lineData.range(of: usageMarker) != nil,
                   lineData.range(of: inputMarker) != nil,
-                  let candidate = parseClaudeLine(lineData, fileDigest: fileDigest, rowIndex: rowIndex) else { return }
+                  let candidate = parseClaudeLine(lineData, fileDigest: fileDigest, conversationID: fileStem, rowIndex: rowIndex) else { return }
             if let existing = byKey[candidate.dedupeKey] {
                 if candidate.tokens.total >= existing.tokens.total {
                     byKey[candidate.dedupeKey] = candidate
@@ -532,7 +564,7 @@ public struct ModelTokenUsageScanner: Sendable {
         return Array(byKey.values)
     }
 
-    private static func parseClaudeLine(_ lineData: Data, fileDigest: String, rowIndex: Int) -> TokenUsageRecord? {
+    private static func parseClaudeLine(_ lineData: Data, fileDigest: String, conversationID: String? = nil, rowIndex: Int) -> TokenUsageRecord? {
         autoreleasepool {
             guard let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
                   obj["type"] as? String == "assistant",
@@ -548,6 +580,8 @@ public struct ModelTokenUsageScanner: Sendable {
                 cacheWrite: int64Value(usage["cache_creation_input_tokens"])
             )
             guard !counts.isEmpty else { return nil }
+            let outDetails = usage["output_tokens_details"] as? [String: Any]
+            let reasoning = int64Value(outDetails?["reasoning_tokens"])
             let rawModel = (message["model"] as? String).flatMap(ModelDisplayCatalog.sanitizeModelID)
                 ?? (obj["requestedModel"] as? String).flatMap(ModelDisplayCatalog.sanitizeModelID)
                 ?? "claude"
@@ -570,7 +604,9 @@ public struct ModelTokenUsageScanner: Sendable {
                 attribution: .claude,
                 modelID: rawModel,
                 timestamp: timestamp,
-                tokens: counts
+                tokens: counts,
+                reasoningOutput: reasoning,
+                conversationID: (obj["sessionId"] as? String) ?? conversationID
             )
         }
     }
@@ -578,25 +614,35 @@ public struct ModelTokenUsageScanner: Sendable {
     // MARK: - Codex Rollout Streaming Parser
 
     public static func parseCodexRollout(url: URL) -> [TokenUsageRecord] {
+        parseCodexRolloutWithQuota(url: url).records
+    }
+
+    public static func parseCodexRolloutWithQuota(url: URL) -> (records: [TokenUsageRecord], quota: AgentQuotaSnapshot?) {
         let fileDigest = IdentityDigest.digest(namespace: "codex-file-v1", components: [url.lastPathComponent])
-        var state = CodexParserState(fileDigest: fileDigest)
+        let fileStem = url.deletingPathExtension().lastPathComponent
+        var state = CodexParserState(fileDigest: fileDigest, conversationID: fileStem)
         streamSafeLines(url: url, maxLineBytes: 262_144) { lineData in
             state.consume(lineData)
         }
-        return state.results
+        return (state.results, state.latestQuota)
     }
 
     public static func parseCodexData(_ data: Data, fileDigest: String = "fixture") -> [TokenUsageRecord] {
-        var state = CodexParserState(fileDigest: fileDigest)
+        parseCodexDataWithQuota(data, fileDigest: fileDigest).records
+    }
+
+    public static func parseCodexDataWithQuota(_ data: Data, fileDigest: String = "fixture") -> (records: [TokenUsageRecord], quota: AgentQuotaSnapshot?) {
+        var state = CodexParserState(fileDigest: fileDigest, conversationID: fileDigest)
         for slice in data.split(separator: 0x0A, omittingEmptySubsequences: true) {
             guard slice.count <= 262_144 else { continue }
             state.consume(Data(slice))
         }
-        return state.results
+        return (state.results, state.latestQuota)
     }
 
     private struct CodexParserState {
         let fileDigest: String
+        let conversationID: String
         let tokenMarker = Data(#""token_count""#.utf8)
         let contextMarker = Data(#""turn_context""#.utf8)
         var currentModel = "codex"
@@ -604,9 +650,11 @@ public struct ModelTokenUsageScanner: Sendable {
         var prevCached: Int64 = 0
         var prevCacheWrite: Int64 = 0
         var prevOutput: Int64 = 0
+        var prevReasoning: Int64 = 0
         var prevTotal: Int64 = 0
         var lineIndex = 0
         var results: [TokenUsageRecord] = []
+        var latestQuota: AgentQuotaSnapshot?
 
         mutating func consume(_ lineData: Data) {
             lineIndex += 1
@@ -627,15 +675,22 @@ public struct ModelTokenUsageScanner: Sendable {
                 guard rowType == "event_msg",
                       let payload = obj["payload"] as? [String: Any],
                       payload["type"] as? String == "token_count",
-                      let info = payload["info"] as? [String: Any],
-                      let totalObj = info["total_token_usage"] as? [String: Any],
                       let rawTime = obj["timestamp"] as? String,
                       let timestamp = AntigravityActivity.parseTimestamp(rawTime) else { return }
+
+                if let rl = payload["rate_limits"] as? [String: Any],
+                   let snap = Self.parseRateLimits(rl, observedAt: timestamp) {
+                    latestQuota = snap
+                }
+
+                guard let info = payload["info"] as? [String: Any],
+                      let totalObj = info["total_token_usage"] as? [String: Any] else { return }
 
                 let curInput = ModelTokenUsageScanner.int64Value(totalObj["input_tokens"])
                 let curCached = ModelTokenUsageScanner.int64Value(totalObj["cached_input_tokens"])
                 let curCacheWrite = ModelTokenUsageScanner.int64Value(totalObj["cache_write_input_tokens"])
                 let curOutput = ModelTokenUsageScanner.int64Value(totalObj["output_tokens"])
+                let curReasoning = ModelTokenUsageScanner.int64Value(totalObj["reasoning_output_tokens"])
                 let curTotal = max(ModelTokenUsageScanner.int64Value(totalObj["total_tokens"]), curInput + curOutput)
 
                 guard curTotal > prevTotal else { return }
@@ -644,12 +699,14 @@ public struct ModelTokenUsageScanner: Sendable {
                 let deltaCached = max(0, curCached - prevCached)
                 let deltaCacheWrite = max(0, curCacheWrite - prevCacheWrite)
                 let deltaOutput = max(0, curOutput - prevOutput)
+                let deltaReasoning = max(0, curReasoning - prevReasoning)
                 let uncachedInput = max(0, deltaInputTotal - deltaCached - deltaCacheWrite)
 
                 prevInput = curInput
                 prevCached = curCached
                 prevCacheWrite = curCacheWrite
                 prevOutput = curOutput
+                prevReasoning = curReasoning
                 prevTotal = curTotal
 
                 let counts = TokenCounts(
@@ -666,9 +723,40 @@ public struct ModelTokenUsageScanner: Sendable {
                     attribution: .codex,
                     modelID: currentModel,
                     timestamp: timestamp,
-                    tokens: counts
+                    tokens: counts,
+                    reasoningOutput: deltaReasoning,
+                    conversationID: conversationID
                 ))
             }
+        }
+
+        private static func parseRateLimits(_ rl: [String: Any], observedAt: Date) -> AgentQuotaSnapshot? {
+            func parseWindow(_ raw: Any?, defaultLabel: String, defaultMinutes: Int) -> AgentQuotaWindow? {
+                guard let dict = raw as? [String: Any],
+                      let usedNum = dict["used_percent"] as? NSNumber else { return nil }
+                let used = usedNum.doubleValue
+                guard used.isFinite else { return nil }
+                let remaining = min(100, max(0, Int((100.0 - used).rounded())))
+                let minutes = (dict["window_minutes"] as? NSNumber)?.intValue ?? defaultMinutes
+                let label: String = {
+                    if minutes >= 7 * 24 * 60 - 60 { return "7 天" }
+                    if minutes >= 60 { return "\(max(1, minutes / 60))h" }
+                    return defaultLabel
+                }()
+                var resetsAt: Date?
+                if let epoch = dict["resets_at"] as? NSNumber {
+                    let v = epoch.doubleValue
+                    resetsAt = Date(timeIntervalSince1970: v > 1e12 ? v / 1000.0 : v)
+                } else if let iso = dict["resets_at"] as? String {
+                    resetsAt = AntigravityActivity.parseTimestamp(iso)
+                }
+                return AgentQuotaWindow(label: label, windowMinutes: minutes, remainingPercent: remaining, resetsAt: resetsAt)
+            }
+
+            let primary = parseWindow(rl["primary"], defaultLabel: "5h", defaultMinutes: 300)
+            let secondary = parseWindow(rl["secondary"], defaultLabel: "7 天", defaultMinutes: 10080)
+            guard primary != nil || secondary != nil else { return nil }
+            return AgentQuotaSnapshot(attribution: .codex, primary: primary, secondary: secondary, observedAt: observedAt)
         }
     }
 
@@ -716,7 +804,8 @@ public struct ModelTokenUsageScanner: Sendable {
                     attribution: .antigravity,
                     modelID: modelID,
                     timestamp: timestamp,
-                    tokens: counts
+                    tokens: counts,
+                    conversationID: conversationID
                 ))
             }
         }

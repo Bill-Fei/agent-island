@@ -42,10 +42,10 @@ enum QASnapshotRenderer {
             size: CGSize(width: 900, height: 720),
             to: directory.appendingPathComponent("03-dashboard-agent-duration.png")
         )
-        // 4. Minimum narrow window check (740 x 580)
+        // 4. Minimum narrow window check (780 x 580)
         render(
             UsageDashboardView(store: store, initialRange: .week, initialDimension: .model, initialMetric: .tokens),
-            size: CGSize(width: 740, height: 580),
+            size: CGSize(width: 780, height: 580),
             to: directory.appendingPathComponent("04-dashboard-narrow.png")
         )
         // 5. FULL Hover Expanded Island Panel (696 x 400 inside notch shell) showing Token mode ON the island!
@@ -54,14 +54,15 @@ enum QASnapshotRenderer {
             let now = Date()
             let t1 = AgentTask(
                 agent: AgentKind.antigravity.displayName,
-                title: "优化灵动岛 Token 用量可视化",
+                title: "Agent 灵动岛项目 AI 转型优化",
                 status: .running,
                 detail: "正在编辑文件",
                 model: "gemini-4-neon-xhigh",
                 updatedAt: now,
                 colorHex: AgentKind.antigravity.colorHex,
                 source: .liveEvent,
-                sourceEvent: "AntigravityTurn"
+                sourceEvent: "AntigravityTurn",
+                sessionID: "demo-agy-1"
             )
             let t2 = AgentTask(
                 agent: AgentKind.claude.displayName,
@@ -119,6 +120,24 @@ enum QASnapshotRenderer {
             size: CGSize(width: 560, height: 460),
             to: directory.appendingPathComponent("07-sanitized-json-preview.png")
         )
+        // 8. Usage Dashboard WITH On-Device AI Diagnosis panel open (900 x 780)
+        let diagSummary = LocalUsageDiagnosticsEngine.buildSummary(
+            records: Array(store.dailyRecords.prefix(7)),
+            rangeLabel: "近 7 天",
+            byAgent: false
+        )
+        let demoReport = UsageDiagnosisReport(
+            engine: .appleFoundationModels,
+            rangeLabel: "近 7 天",
+            insights: LocalUsageDiagnosticsEngine.generateDeterministicInsights(from: diagSummary)
+        )
+        store.setPreviewDiagnosisReport(demoReport)
+        render(
+            UsageDashboardView(store: store, initialRange: .week, initialDimension: .model, initialMetric: .tokens),
+            size: CGSize(width: 900, height: 780),
+            to: directory.appendingPathComponent("08-dashboard-ai-diagnosis.png")
+        )
+        store.clearDiagnosis()
     }
 
     private static func render<V: View>(_ view: V, size: CGSize, to url: URL) {

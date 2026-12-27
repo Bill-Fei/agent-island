@@ -66,10 +66,21 @@ public struct IslandSpring: Sendable {
     }
     private var isContracting = false
     private var forcedMonotonic = false
+    public var openResponse: Double
+    public var openDamping: Double
+    public var closeResponse: Double
 
-    public init(_ value: Double) {
+    public init(
+        _ value: Double,
+        openResponse: Double = 0.48,
+        openDamping: Double = 0.84,
+        closeResponse: Double = 0.34
+    ) {
         self.value = value
         self.target = value
+        self.openResponse = openResponse
+        self.openDamping = openDamping
+        self.closeResponse = closeResponse
     }
 
     public var isSettled: Bool { abs(value - target) < 0.025 && abs(velocity) < 0.25 }
@@ -100,7 +111,7 @@ public struct IslandSpring: Sendable {
         if isContracting || forcedMonotonic {
             // A reversal may arrive while the opening spring still moves out.
             // Clamp that velocity before integrating a critically damped close.
-            let omega = 2 * Double.pi / 0.32
+            let omega = 2 * Double.pi / max(0.08, closeResponse)
             let direction = value >= target ? 1.0 : -1.0
             let distance = abs(value - target)
             let inwardVelocity = min(0, velocity * direction)
@@ -112,8 +123,8 @@ public struct IslandSpring: Sendable {
             velocity = remaining == 0 ? 0 : direction * closingVelocity
             return
         }
-        let omega = 2 * Double.pi / 0.48
-        let damping = 0.84
+        let omega = 2 * Double.pi / max(0.12, openResponse)
+        let damping = min(0.98, max(0.65, openDamping))
         let damped = omega * sqrt(1 - damping * damping)
         let decay = exp(-damping * omega * dt)
         let offset = value - target

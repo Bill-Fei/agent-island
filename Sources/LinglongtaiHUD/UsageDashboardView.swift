@@ -145,6 +145,9 @@ struct UsageDashboardView: View {
                             emptyStateView
                         } else {
                             kpiStrip
+                            if store.isDiagnosing || store.diagnosisReport != nil {
+                                diagnosisStrip
+                            }
                             chartsRow
                             dailyLogSection
                         }
@@ -157,7 +160,7 @@ struct UsageDashboardView: View {
                 footerBar
             }
         }
-        .frame(minWidth: 740, minHeight: 560)
+        .frame(minWidth: 780, minHeight: 560)
         .preferredColorScheme(.dark)
         .sheet(isPresented: $ui.showingSyncSheet) {
             syncSheet
@@ -167,10 +170,12 @@ struct UsageDashboardView: View {
         }
         .onChange(of: ui.dimension) { _ in
             ui.selectedEntityKey = nil
+            store.clearDiagnosis()
         }
         .onChange(of: ui.range) { _ in
             ui.hoveredDayKey = nil
             ui.hoveredHour = nil
+            store.clearDiagnosis()
         }
     }
 
@@ -350,14 +355,16 @@ struct UsageDashboardView: View {
     // MARK: - 1. Top Control Bar
 
     private var headerBar: some View {
-        HStack(spacing: 14) {
-            HStack(spacing: 10) {
-                LinglongtaiBrandMark(size: 30)
+        HStack(spacing: 8) {
+            HStack(spacing: 9) {
+                LinglongtaiBrandMark(size: 28)
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         Text("AI 用量复盘")
-                            .font(.system(size: 15, weight: .semibold, design: .rounded))
+                            .font(.system(size: 14.5, weight: .semibold, design: .rounded))
                             .foregroundStyle(.white)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                         if store.isDemoMode {
                             Text("演示数据")
                                 .font(.system(size: 10, weight: .medium))
@@ -365,20 +372,65 @@ struct UsageDashboardView: View {
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
                                 .background(HUDColorTokens.attention.opacity(0.14), in: Capsule())
+                                .lineLimit(1)
+                                .fixedSize()
                         }
                     }
                     Text(headerSubtitle)
-                        .font(.system(size: 11))
+                        .font(.system(size: 10.5))
                         .foregroundStyle(.white.opacity(0.45))
                         .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
             }
 
-            Spacer(minLength: 8)
+            Spacer(minLength: 4)
 
             segmentedControl(items: TimeRange.allCases, selection: $ui.range) { L($0.rawValue) }
 
             segmentedControl(items: BreakdownDimension.allCases, selection: $ui.dimension) { L($0.rawValue) }
+
+            Button {
+                if store.diagnosisReport != nil || store.isDiagnosing {
+                    store.clearDiagnosis()
+                } else {
+                    store.generateDiagnosis(
+                        records: scopedRecords,
+                        rangeLabel: L(ui.range.rawValue),
+                        byAgent: ui.dimension == .agent
+                    )
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    if store.isDiagnosing {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(store.diagnosisReport != nil ? HUDColorTokens.info : .white.opacity(0.76))
+                    }
+                    Text(L(store.isDiagnosing ? "分析中…" : (store.diagnosisReport != nil ? "收起诊断" : "AI 诊断")))
+                        .font(.system(size: 11, weight: .medium))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(.white.opacity(0.88))
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(
+                    (store.diagnosisReport != nil ? HUDColorTokens.info.opacity(0.18) : Color.white.opacity(0.06)),
+                    in: Capsule()
+                )
+                .overlay(
+                    Capsule().stroke(
+                        store.diagnosisReport != nil ? HUDColorTokens.info.opacity(0.35) : Color.white.opacity(0.09),
+                        lineWidth: 1
+                    )
+                )
+            }
+            .buttonStyle(.plain)
+            .fixedSize()
+            .disabled(scopedRecords.isEmpty)
+            .help("仅读取本机脱敏统计 JSON，在端侧离线生成 3 条效能诊断")
 
             Button {
                 ui.showingSyncSheet = true
@@ -396,8 +448,8 @@ struct UsageDashboardView: View {
                         .lineLimit(1)
                 }
                 .foregroundStyle(.white.opacity(0.84))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
                 .background(Color.white.opacity(0.06), in: Capsule())
                 .overlay(Capsule().stroke(Color.white.opacity(0.09), lineWidth: 1))
             }
@@ -421,8 +473,8 @@ struct UsageDashboardView: View {
                   : L("重新扫描本地模型与工作时长记录"))
             .accessibilityLabel("刷新用量数据")
         }
-        .padding(.horizontal, 24)
-        .padding(.vertical, 14)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 13)
     }
 
     private var headerSubtitle: String {
@@ -461,8 +513,8 @@ struct UsageDashboardView: View {
                     Text(label(item))
                         .font(.system(size: 11, weight: active ? .semibold : .medium))
                         .foregroundStyle(active ? .white : .white.opacity(0.55))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4.5)
                         .background(active ? Color.white.opacity(0.13) : Color.clear, in: Capsule())
                         .lineLimit(1)
                 }
@@ -511,6 +563,87 @@ struct UsageDashboardView: View {
         Rectangle()
             .fill(Color.white.opacity(0.07))
             .frame(width: 1, height: 44)
+    }
+
+    // MARK: - 2.5 On-Device AI Efficiency Diagnosis Strip (Opt-In, Offline, Sanitized JSON Only)
+
+    private var diagnosisStrip: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(HUDColorTokens.info)
+                Text("端侧效能诊断")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.92))
+                if let report = store.diagnosisReport {
+                    Text(L(report.engine.rawValue))
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.65))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Color.white.opacity(0.07), in: Capsule())
+                }
+                Spacer(minLength: 4)
+                Text("仅读本机脱敏统计 · 点卡片联动高亮图表")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.white.opacity(0.42))
+                    .lineLimit(1)
+            }
+
+            if store.isDiagnosing {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("正在本机离线分析区间用量结构…")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.white.opacity(0.58))
+                }
+                .padding(.vertical, 10)
+            } else if let report = store.diagnosisReport {
+                HStack(alignment: .top, spacing: 10) {
+                    ForEach(report.insights) { insight in
+                        let isFocused = insight.focusKey != nil && ui.selectedEntityKey == insight.focusKey
+                        let toneColor: Color = {
+                            switch insight.tone {
+                            case .attention: return HUDColorTokens.attention
+                            case .success: return HUDColorTokens.success
+                            case .info: return HUDColorTokens.info
+                            }
+                        }()
+                        Button {
+                            guard let key = insight.focusKey else { return }
+                            ui.selectedEntityKey = (ui.selectedEntityKey == key) ? nil : key
+                        } label: {
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text(insight.tag)
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundStyle(toneColor)
+                                    .lineLimit(1)
+                                Text(insight.body)
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.white.opacity(0.82))
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .padding(11)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                            .background(
+                                Color.white.opacity(isFocused ? 0.11 : 0.045),
+                                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .stroke(isFocused ? toneColor.opacity(0.55) : Color.white.opacity(0.08), lineWidth: 1)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .background(Color.white.opacity(0.028), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Color.white.opacity(0.08), lineWidth: 1))
     }
 
     private func kpiColumn(title: String, value: String, tint: Color, detail: String) -> some View {

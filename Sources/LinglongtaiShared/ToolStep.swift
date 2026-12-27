@@ -8,6 +8,13 @@ public struct ToolStep: Codable, Equatable, Identifiable, Sendable {
     public var state: State
     public var updatedAt: Date
 
+    public init(id: String, label: String, state: State, updatedAt: Date) {
+        self.id = id
+        self.label = label
+        self.state = state
+        self.updatedAt = updatedAt
+    }
+
     public static func label(for name: String?) -> String {
         switch name {
         case "Bash", "exec_command", "shell", "shell_command", "run_command", "manage_task": return "执行命令"

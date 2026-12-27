@@ -26,20 +26,27 @@ struct HUDRootView: View {
                     .opacity(frame.mediumOpacity)
                     .allowsHitTesting(store.presentation == .medium && frame.mediumOpacity >= 0.95)
                     .accessibilityHidden(store.presentation != .medium)
-                // Only geometry observes the animation clock. History and
-                // details react to task changes, not every spring sample.
+                // Only geometry observes the animation clock. Keep expanded content
+                // optically crisp (0.94 -> 1.0 gentle bloom + 10pt vertical glide)
+                // masked by the liquid notch shell instead of squishing down to 0.08x.
+                let heavyReveal = max(0, min(1, frame.heavyOpacity))
+                let visualHeavyScale = 0.95 + 0.05 * heavyReveal
                 HUDExpandedContent(store: store)
                     .frame(width: IslandLayout.heavyContentSize.width, height: IslandLayout.heavyContentSize.height)
-                    .scaleEffect(frame.heavyScale, anchor: .top)
+                    .scaleEffect(visualHeavyScale, anchor: .top)
+                    .offset(y: (1 - heavyReveal) * -8)
+                    .blur(radius: heavyReveal >= 0.99 ? 0 : (1 - heavyReveal) * 2.0)
                     .padding(.top, surface.layout.safeTop + 6)
-                    .opacity(frame.heavyOpacity)
+                    .opacity(heavyReveal)
                     .allowsHitTesting(store.presentation == .heavy && frame.heavyOpacity >= 0.95)
                     .accessibilityHidden(store.presentation != .heavy)
                 if let request = store.displayedApproval {
+                    let approvalReveal = max(0, min(1, frame.approvalOpacity))
                     ApprovalReviewView(request: request, store: store)
-                        .scaleEffect(frame.approvalScale, anchor: .top)
+                        .scaleEffect(0.95 + 0.05 * approvalReveal, anchor: .top)
+                        .offset(y: (1 - approvalReveal) * -8)
                         .padding(.top, surface.layout.safeTop)
-                        .opacity(frame.approvalOpacity)
+                        .opacity(approvalReveal)
                         .allowsHitTesting(store.presentation == .approval && frame.approvalOpacity >= 0.95)
                         .accessibilityHidden(store.presentation != .approval)
                 }
@@ -237,6 +244,19 @@ private struct HUDActivityContent: View {
                     .help("查看本次请求并直接批准，无需打开应用")
             } else if let task = store.activeTask, store.approvalFeedback(for: task) != nil {
                 detailButton(title: "等 App 确认", tint: HUDColorTokens.attention)
+            } else if let alert = store.activeProactiveAlert, store.calibrationPreview == nil {
+                Button { store.openProactiveAlert(alert) } label: {
+                    HStack(spacing: 4) {
+                        Circle().fill(HUDColorTokens.attention).frame(width: 5.5, height: 5.5)
+                        Text(alert.notchLabel)
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(HUDColorTokens.attention)
+                    .padding(.horizontal, 8).padding(.vertical, 2)
+                    .background(HUDColorTokens.attention.opacity(0.18), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .help("\(alert.headline)：\(alert.detail)")
             } else {
                 detailButton(title: store.mediumStatusText, tint: .white.opacity(0.8))
             }
@@ -298,7 +318,6 @@ struct HUDExpandedContent: View {
     @ObservedObject var store: TaskStore
     @ObservedObject private var presence = AgentPresence.shared
     @ObservedObject private var conversationTitles = ConversationTitleStore.shared
-    @ObservedObject private var stepList = StepListDisclosure.shared
     @ObservedObject private var usageStore = UsageDashboardStore.shared
     var initialUsageBarMode: TodayUsageBar.DisplayMode = .tokens
 
@@ -458,114 +477,15 @@ struct HUDExpandedContent: View {
         Group {
             if let task = store.selectedTask {
                 let state = visualState(for: task)
-                VStack(alignment: .leading, spacing: 0) {
-                    HStack(alignment: .center, spacing: 8) {
-                        AgentAvatar(task: task, size: 32)
-                        Text(L(task.agent))
-                            .font(HUDTypography.bodyEmphasis)
-                            .foregroundStyle(.white)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.9)
-                        Spacer(minLength: 4)
-                        if task.profile.kind != .custom {
-                            Button {
-                                presence.open(task.profile.kind)
-                            } label: {
-                                Text(L(presence.opening.contains(task.profile.kind) ? "正在打开…" : "打开应用"))
-                                    .font(HUDTypography.captionEmphasis)
-                                    .foregroundStyle(HUDColorTokens.info)
-                                    .padding(.horizontal, 11)
-                                    .padding(.vertical, 7)
-                                    .background(HUDColorTokens.info.opacity(0.14), in: Capsule())
-                                    // Match the interaction region to the visible pill,
-                                    // including the padding, not only its text glyphs.
-                                    .contentShape(Capsule())
-                            }
-                            .buttonStyle(.plain)
-                            .fixedSize()
-                            .disabled(presence.opening.contains(task.profile.kind))
-                            .help("打开桌面应用；终端和 IDE 任务请回到原会话处理。")
-                        }
-                    }
-
-                    if let error = presence.launchErrors[task.profile.kind] {
-                        Text(L(error)).font(HUDTypography.caption)
-                            .foregroundStyle(HUDColorTokens.attention).padding(.top, 8)
-                    }
-                    // Fixed identity: which conversation, and its state at a glance.
-                    Text(L(conversationTitles.title(for: task)))
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.top, 14)
-                        .textSelection(.enabled)
-                    HStack(spacing: 8) {
-                        TaskStateIndicator(state: state, visible: store.presentation == .heavy,
-                                           label: store.plainStatus(for: task))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(state.tint.opacity(0.14), in: Capsule())
-                        Text(task.updatedAt, style: .time).monospacedDigit()
-                            .font(HUDTypography.caption).foregroundStyle(.secondary)
-                        if let modelBadge = detailModelBadge(for: task) {
-                            Text("· \(modelBadge)")
-                                .font(HUDTypography.caption)
-                                .foregroundStyle(.white.opacity(0.42))
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                        }
-                        Spacer(minLength: 0)
-                        if state == .failed {
-                            Button {
-                                store.resyncStatus(for: task)
-                            } label: {
-                                Image(systemName: "arrow.clockwise")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(HUDColorTokens.info)
-                                    .frame(width: 24, height: 24)
-                                    .background(HUDColorTokens.info.opacity(0.14), in: Circle())
-                            }
-                            .buttonStyle(.plain)
-                            .help("重新同步状态；不会重新执行任务")
-                            .accessibilityLabel("重新同步状态，不会重新执行任务")
-                        }
-                    }
-                    .padding(.top, 8)
-
-                    // A hairline marks where the fixed part ends; the fade at the
-                    // bottom says there is more below.
-                    Rectangle().fill(Color.white.opacity(0.08)).frame(height: 1)
-                        .padding(.top, 14)
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 16) {
-                            outcomeCard(for: task, state: state)
-                            stepSummary(for: task, state: state)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.top, 14)
-                        // Same as the task list: the scroll runs to the pane's
-                        // bottom edge and the breathing room lives inside it.
-                        .padding(.bottom, 24)
-                    }
-                    .frame(maxHeight: .infinity, alignment: .top)
-                    .mask(
-                        VStack(spacing: 0) {
-                            Color.black
-                            LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
-                                .frame(height: 20)
-                        }
-                    )
-
-                    if hasDetailActions(for: task) {
-                        actionBar(for: task)
-                            .padding(.top, 12)
-                            .padding(.bottom, 12)
-                    }
-                }
-                .padding(.horizontal, 18)
-                .padding(.top, 14)
+                IslandTelemetryPane(
+                    task: task,
+                    state: state,
+                    conversationTitle: conversationTitles.title(for: task),
+                    modelBadge: detailModelBadge(for: task),
+                    store: store,
+                    usageStore: usageStore,
+                    presence: presence
+                )
             } else {
                 VStack(spacing: 12) {
                     Image(systemName: "sparkles")
@@ -594,170 +514,11 @@ struct HUDExpandedContent: View {
 
     /// One tinted card that says where things stand and where to go next.
     /// The island never reads replies, so finished work points back to the app.
-    @ViewBuilder private func outcomeCard(for task: AgentTask, state: TaskVisualState) -> some View {
-        let app = L(task.profile.kind == .custom ? "原应用" : task.agent)
-        let text: String = {
-            switch state {
-            case .completed: return LF("回复和改动在 %@ 里", app)
-            case .failed: return LF("出错了 · 去 %@ 看原因", app)
-            case .cancelled: return task.sourceEvent == "SessionEnd" ? "会话已关闭" : "这一轮被中断了"
-            case .unknown, .untracked: return state.unknownExplanation ?? store.currentStepText(for: task)
-            default: return store.currentStepText(for: task)
-            }
-        }()
-        let opens = task.profile.kind != .custom && [.completed, .failed, .attention, .checkingPermission].contains(state)
-        let tint = state == .completed ? HUDColorTokens.success : state.tint
-        let card = HStack(alignment: .center, spacing: 10) {
-            if state.animates {
-                CompactActivityGlyph(height: 20, active: store.presentation == .heavy)
-                    .frame(width: 13, height: 13)
-                    .foregroundStyle(tint)
-            } else {
-                Image(systemName: state.symbol)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(tint)
-            }
-            Text(L(text))
-                .font(HUDTypography.bodyEmphasis)
-                .foregroundStyle(.white.opacity(0.9))
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            if opens {
-                HStack(spacing: 3) {
-                    Text("查看")
-                    Image(systemName: "arrow.up.forward").font(.system(size: 9, weight: .bold))
-                }
-                .font(HUDTypography.captionEmphasis)
-                .foregroundStyle(HUDColorTokens.info)
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 11)
-        .background(tint.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(tint.opacity(0.18)))
-        if opens {
-            Button { presence.open(task.profile.kind) } label: { card.contentShape(Rectangle()) }
-                .buttonStyle(.plain)
-                .disabled(presence.opening.contains(task.profile.kind))
-                .help("打开 \(app)")
-        } else {
-            card
-        }
-    }
-
-    @ViewBuilder private func stepSummary(for task: AgentTask, state: TaskVisualState) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(L(state.group == .ended ? "做了什么" : "已完成的步骤"))
-                .font(HUDTypography.captionEmphasis).foregroundStyle(.secondary)
-            let counts = task.toolStepCounts
-            if counts.isEmpty {
-                Text(L(state.group == .ended ? "没有收到工具记录" : "还没有完成的步骤"))
-                    .font(HUDTypography.body).foregroundStyle(.secondary)
-            } else {
-                let failed = task.failedToolStepCount
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 64), spacing: 8)], alignment: .leading, spacing: 8) {
-                    ForEach(counts, id: \.verb) { item in
-                        countTile(value: item.count, label: item.verb, tint: .white)
-                    }
-                    if failed > 0 {
-                        countTile(value: failed, label: "出错", tint: HUDColorTokens.attention)
-                    }
-                }
-                if task.hasUnidentifiedToolSteps {
-                    Text("部分步骤没有编号，次数可能偏多")
-                        .font(HUDTypography.caption).foregroundStyle(.secondary)
-                }
-                // Tiles already tell short turns; the list is only worth it for longer ones.
-                if task.returnedToolSteps.count >= 3 {
-                    let expanded = stepList.expandedTaskID == task.id
-                    Button {
-                        stepList.expandedTaskID = expanded ? nil : task.id
-                    } label: {
-                        HStack(spacing: 4) {
-                            Text(L(expanded ? "收起明细" : "查看明细"))
-                            Image(systemName: expanded ? "chevron.up" : "chevron.down")
-                                .font(.system(size: 9, weight: .semibold))
-                        }
-                        .font(HUDTypography.caption)
-                        .foregroundStyle(HUDColorTokens.info)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .padding(.top, 2)
-                    if expanded {
-                        VStack(alignment: .leading, spacing: 7) {
-                            ForEach(Array(task.returnedToolSteps.prefix(30))) { step in
-                                HStack(alignment: .top) {
-                                    Text(L(step.label) + (step.state == .failed ? L(" · 出错") : ""))
-                                        .foregroundStyle(step.state == .failed ? HUDColorTokens.attention : .white.opacity(0.72))
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                    Text(step.updatedAt, style: .time).monospacedDigit().foregroundStyle(.secondary)
-                                }.font(HUDTypography.caption)
-                            }
-                            if task.returnedToolSteps.count > 30 {
-                                Text("只列出最近 30 条，上面的次数包含全部").font(HUDTypography.caption).foregroundStyle(.secondary)
-                            }
-                        }
-                        .padding(10)
-                        .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    }
-                }
-            }
-        }
-    }
-
-    private func countTile(value: Int, label: String, tint: Color) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text("\(value)")
-                .font(.system(size: 18, weight: .semibold, design: .rounded))
-                .monospacedDigit()
-                .foregroundStyle(tint)
-            Text(L(label))
-                .font(HUDTypography.caption)
-                .foregroundStyle(tint == .white ? .white.opacity(0.5) : tint.opacity(0.8))
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(tint.opacity(tint == .white ? 0.05 : 0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-    }
-
     private func detailModelBadge(for task: AgentTask) -> String? {
         let trimmed = task.model.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed != task.profile.defaultModel else { return nil }
         return ModelDisplayCatalog.describe(trimmed).displayName
     }
-
-    private func hasDetailActions(for task: AgentTask) -> Bool {
-        // No footer caption: the status pill and the outcome card already say
-        // where to act, and the steps get the space down to the pane's edge.
-        store.approvalRequest(for: task) != nil || store.displayedStatus(for: task) == "结果未知"
-    }
-
-    private func actionBar(for task: AgentTask) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            if store.approvalRequest(for: task) != nil {
-                ActionButton(title: "批准请求…", systemName: "hand.raised", tint: HUDColorTokens.attention) {
-                    store.reviewApproval(for: task)
-                }
-            }
-            if store.displayedStatus(for: task) == "结果未知" {
-                Button("从岛上移除") { store.dismissTask(task) }
-                    .font(HUDTypography.caption)
-                    .buttonStyle(.plain)
-                    .foregroundStyle(.secondary)
-                    .fixedSize()
-                    .help("只移除本地显示，不会停止 Agent；后续真实事件仍可再次出现。")
-            }
-        }
-    }
-}
-
-
-/// Which task's step list is open. Keyed by task so switching tasks closes it.
-private final class StepListDisclosure: ObservableObject {
-    static let shared = StepListDisclosure()
-    @Published var expandedTaskID: UUID?
 }
 
 private struct LiveOrb: View {

@@ -24,6 +24,11 @@ final class TaskStore: ObservableObject {
     @Published var autoPopOnEvent: Bool
     @Published var heavyOnHover: Bool
     @Published var autoOpenApproval: Bool
+    @Published var loopGuardEnabled: Bool
+    @Published var repoCollisionGuardEnabled: Bool
+    @Published var autoMuteInMeeting: Bool
+    @Published private(set) var proactiveAlerts: [ProactiveAlert] = []
+    @Published private(set) var isMeetingMuted = false
     @Published var notchOffset: Double
     @Published var notchWidthAdjustment: Double
     @Published var activityWidth: Double
@@ -359,6 +364,12 @@ final class TaskStore: ObservableObject {
     private var lastDoubaoPoll = Date.distantPast
     private var doubaoPollInFlight = false
     private static let doubaoPollInterval: TimeInterval = 3
+    private var lastProactivePoll = Date.distantPast
+    private var proactivePollInFlight = false
+    private var activeAgentGitRoots: [AgentKind: Set<String>] = [:]
+    private var dismissedProactiveMarks: [String: Int] = [:]
+    private var surfacedProactiveMarks: [String: Int] = [:]
+    private static let proactivePollInterval: TimeInterval = 4
     private var eventPulseUntil = Date.distantPast
     private var mediumUntil = Date.distantPast
     private var highlightedTaskID: UUID?
@@ -496,6 +507,9 @@ final class TaskStore: ObservableObject {
     private let autoPopKey = "dynamicIsland.autoPopOnEvent"
     private let heavyOnHoverKey = "dynamicIsland.heavyOnHover"
     private let autoOpenApprovalKey = "dynamicIsland.autoOpenApproval"
+    private let loopGuardKey = "dynamicIsland.loopGuardEnabled"
+    private let repoCollisionGuardKey = "dynamicIsland.repoCollisionGuardEnabled"
+    private let autoMuteInMeetingKey = "dynamicIsland.autoMuteInMeeting"
     private let notchOffsetKey = "dynamicIsland.notchOffset"
     private let notchWidthAdjustmentKey = "dynamicIsland.notchWidthAdjustment"
     private let activityWidthKey = "dynamicIsland.activityWidth"
@@ -513,6 +527,9 @@ final class TaskStore: ObservableObject {
         heavyOnHover = UserDefaults.standard.object(forKey: heavyOnHoverKey) as? Bool ?? true
         autoOpenApproval = !isAcceptancePreview && (arguments.contains("--auto-open-approval")
             || UserDefaults.standard.object(forKey: autoOpenApprovalKey) as? Bool ?? false)
+        loopGuardEnabled = UserDefaults.standard.object(forKey: loopGuardKey) as? Bool ?? true
+        repoCollisionGuardEnabled = UserDefaults.standard.object(forKey: repoCollisionGuardKey) as? Bool ?? true
+        autoMuteInMeeting = UserDefaults.standard.object(forKey: autoMuteInMeetingKey) as? Bool ?? true
         notchOffset = UserDefaults.standard.object(forKey: notchOffsetKey) as? Double ?? 0
         notchWidthAdjustment = UserDefaults.standard.object(forKey: notchWidthAdjustmentKey) as? Double ?? 0
         activityWidth = UserDefaults.standard.object(forKey: activityWidthKey) as? Double ?? 228
@@ -550,6 +567,7 @@ final class TaskStore: ObservableObject {
                 self?.pollHostPrompts()
                 self?.resolveCodexApprovalsAnsweredInApp()
                 self?.consumeDoubaoTrajectories()
+                self?.pollProactiveGuards()
                 self?.pruneExpiredHistoryIfDue()
                 self?.refreshPresentation()
                 await self?.reconcileCodexActivity()
@@ -1862,13 +1880,141 @@ final class TaskStore: ObservableObject {
             if presentation != calibrationPreview { presentation = calibrationPreview }
             return
         }
+        recomputeProactiveAlerts()
+        let meetingMutedNow = autoMuteInMeeting && isMeetingMuted
+        if !meetingMutedNow, let alert = activeProactiveAlert,
+           surfacedProactiveMarks[alert.id] != alert.severityWatermark {
+            surfacedProactiveMarks[alert.id] = alert.severityWatermark
+            mediumUntil = max(mediumUntil, now().addingTimeInterval(10))
+            eventPulseUntil = mediumUntil
+            if let taskID = alert.involvedTaskIDs.first {
+                highlightedTaskID = taskID
+            }
+        }
         let next = interaction.presentation(
             hasLiveEvent: hasLiveEvent,
-            autoPop: autoPopOnEvent,
+            autoPop: autoPopOnEvent && !meetingMutedNow,
             hoverEnabled: heavyOnHover,
-            prefersMedium: now() < mediumUntil
+            prefersMedium: !meetingMutedNow && now() < mediumUntil
         )
         if presentation != next { presentation = next }
+    }
+
+    // MARK: - Proactive Service Guards (Loop / Collision / Meeting Auto-Mute)
+
+    func setLoopGuardEnabled(_ enabled: Bool) {
+        loopGuardEnabled = enabled
+        if !isAcceptancePreview { UserDefaults.standard.set(enabled, forKey: loopGuardKey) }
+        recomputeProactiveAlerts()
+        refreshPresentation()
+    }
+
+    func setRepoCollisionGuardEnabled(_ enabled: Bool) {
+        repoCollisionGuardEnabled = enabled
+        if !enabled { activeAgentGitRoots = [:] }
+        if !isAcceptancePreview { UserDefaults.standard.set(enabled, forKey: repoCollisionGuardKey) }
+        recomputeProactiveAlerts()
+        refreshPresentation()
+    }
+
+    func setAutoMuteInMeeting(_ enabled: Bool) {
+        autoMuteInMeeting = enabled
+        if !enabled { isMeetingMuted = false }
+        if !isAcceptancePreview { UserDefaults.standard.set(enabled, forKey: autoMuteInMeetingKey) }
+        refreshPresentation()
+    }
+
+    var activeProactiveAlert: ProactiveAlert? {
+        proactiveAlerts.first { alert in
+            guard let dismissedAt = dismissedProactiveMarks[alert.id] else { return true }
+            return alert.severityWatermark >= dismissedAt + 2
+        }
+    }
+
+    func proactiveAlert(for task: AgentTask) -> ProactiveAlert? {
+        proactiveAlerts.first { alert in
+            guard alert.involvedTaskIDs.contains(task.id) else { return false }
+            if let dismissedAt = dismissedProactiveMarks[alert.id], alert.severityWatermark < dismissedAt + 2 {
+                return false
+            }
+            return true
+        }
+    }
+
+    func dismissProactiveAlert(_ alert: ProactiveAlert) {
+        dismissedProactiveMarks[alert.id] = alert.severityWatermark
+        if let first = alert.involvedTaskIDs.first, highlightedTaskID == first {
+            mediumUntil = .distantPast
+            eventPulseUntil = .distantPast
+        }
+        recomputeProactiveAlerts()
+        refreshPresentation()
+    }
+
+    func openProactiveAlert(_ alert: ProactiveAlert) {
+        if let taskID = alert.involvedTaskIDs.first,
+           let task = tasks.first(where: { $0.id == taskID }) {
+            select(task)
+        }
+        showTaskDetails()
+    }
+
+    private func pollProactiveGuards() {
+        guard !isIsolatedRun, !demoPreviewActive, !proactivePollInFlight else { return }
+        let current = now()
+        guard current.timeIntervalSince(lastProactivePoll) >= Self.proactivePollInterval else { return }
+        lastProactivePoll = current
+        let needMeetingCheck = autoMuteInMeeting
+        let liveRunningCount = tasks.filter { isRunning($0) && $0.status == .running }.count
+        let needCollisionCheck = repoCollisionGuardEnabled && liveRunningCount >= 2
+        guard needMeetingCheck || needCollisionCheck else {
+            if isMeetingMuted { isMeetingMuted = false }
+            if !activeAgentGitRoots.isEmpty { activeAgentGitRoots = [:] }
+            return
+        }
+        proactivePollInFlight = true
+        Task { @MainActor [weak self] in
+            let (micActive, roots) = await Task.detached(priority: .utility) {
+                let mic = needMeetingCheck ? MeetingMuteMonitor.isMicrophoneActiveInSystem() : false
+                let gitRoots = needCollisionCheck ? ActiveWorkspaceMonitor.activeGitRootsByAgent() : [:]
+                return (mic, gitRoots)
+            }.value
+            guard let self else { return }
+            self.proactivePollInFlight = false
+            let changed = (self.isMeetingMuted != micActive) || (self.activeAgentGitRoots != roots)
+            self.isMeetingMuted = micActive
+            self.activeAgentGitRoots = roots
+            if changed {
+                self.recomputeProactiveAlerts()
+                self.refreshPresentation()
+            }
+        }
+    }
+
+    private func recomputeProactiveAlerts() {
+        var combined: [ProactiveAlert] = []
+        if loopGuardEnabled {
+            let liveRunning = tasks.filter { isRunning($0) && $0.status == .running }
+            combined.append(contentsOf: LoopSpinDetector.detect(tasks: liveRunning, now: now()))
+        }
+        if repoCollisionGuardEnabled && !activeAgentGitRoots.isEmpty {
+            let runningByAgent = Dictionary(grouping: tasks.filter { isRunning($0) && $0.status == .running }, by: { $0.profile.kind })
+            var workspaces: [ActiveAgentWorkspace] = []
+            for (agent, roots) in activeAgentGitRoots {
+                guard let task = runningByAgent[agent]?.first else { continue }
+                for root in roots {
+                    workspaces.append(ActiveAgentWorkspace(taskID: task.id, agent: agent, gitRoot: root))
+                }
+            }
+            combined.append(contentsOf: RepoCollisionDetector.detect(workspaces: workspaces))
+        }
+        // Prune dismissal watermarks for alerts that are no longer active.
+        let activeIDs = Set(combined.map(\.id))
+        dismissedProactiveMarks = dismissedProactiveMarks.filter { activeIDs.contains($0.key) }
+        surfacedProactiveMarks = surfacedProactiveMarks.filter { activeIDs.contains($0.key) }
+        if proactiveAlerts != combined {
+            proactiveAlerts = combined
+        }
     }
 
     /// Sources that report they cannot resolve a turn; shown as 结果未知.

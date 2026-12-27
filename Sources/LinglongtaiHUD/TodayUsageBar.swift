@@ -183,26 +183,39 @@ struct TodayUsageBar: View {
     }
 
     private var inlineModeSwitch: some View {
-        HStack(spacing: 1) {
+        HStack(spacing: 2) {
             ForEach(DisplayMode.allCases) { mode in
                 let selected = effectiveMode == mode
                 Button {
-                    ui.mode = mode
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.84)) {
+                        ui.mode = mode
+                    }
                 } label: {
                     Text(L(mode.rawValue))
-                        .font(.system(size: 9.5, weight: selected ? .semibold : .medium))
-                        .foregroundStyle(selected ? .white : .white.opacity(0.45))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(selected ? Color.white.opacity(0.14) : Color.clear, in: Capsule())
+                        .font(.system(size: 11, weight: selected ? .semibold : .medium))
+                        .foregroundStyle(selected ? Color.white : Color.white.opacity(0.58))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 3.5)
+                        .background {
+                            if selected {
+                                Capsule()
+                                    .fill(Color.white.opacity(0.22))
+                                    .overlay(
+                                        Capsule().strokeBorder(Color.white.opacity(0.26), lineWidth: 0.8)
+                                    )
+                                    .shadow(color: .black.opacity(0.32), radius: 2, y: 1)
+                            }
+                        }
+                        .contentShape(Capsule())
                         .lineLimit(1)
                 }
                 .buttonStyle(.plain)
                 .fixedSize()
             }
         }
-        .padding(1.5)
-        .background(Color.white.opacity(0.06), in: Capsule())
+        .padding(2.5)
+        .background(Color.white.opacity(0.08), in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.white.opacity(0.13), lineWidth: 0.8))
     }
 
     private var accessibilitySummary: String {

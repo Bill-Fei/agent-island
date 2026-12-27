@@ -14,6 +14,7 @@ struct AppSettingsView: View {
                 VStack(alignment: .leading, spacing: 24) {
                     header
                     behaviorSection
+                    proactiveGuardSection
                     sizingSection
                     agentsSection
                     dataSection
@@ -77,6 +78,49 @@ struct AppSettingsView: View {
                     title: "悬停查看详情",
                     detail: "悬停 0.2 秒展开，移开后收起。"
                     )
+            }
+        }
+    }
+
+    private var proactiveGuardSection: some View {
+        SettingsCard(
+            title: "主动守护",
+            subtitle: "仅凭本机状态与步骤元数据工作，不读取聊天正文。"
+        ) {
+            Toggle(isOn: Binding(
+                get: { store.loopGuardEnabled },
+                set: { store.setLoopGuardEnabled($0) }
+            )) {
+                SettingLabel(
+                    title: "死循环与空转提醒",
+                    detail: "全自动执行中同一任务短时间连续失败多次时，在刘海轻提示止损。"
+                )
+            }
+
+            Divider()
+
+            Toggle(isOn: Binding(
+                get: { store.repoCollisionGuardEnabled },
+                set: { store.setRepoCollisionGuardEnabled($0) }
+            )) {
+                SettingLabel(
+                    title: "同仓库撞车提醒",
+                    detail: "检测到两个及以上 Agent 同时改动同一个 Git 仓库时提醒，防止互相覆盖。"
+                )
+            }
+
+            Divider()
+
+            Toggle(isOn: Binding(
+                get: { store.autoMuteInMeeting },
+                set: { store.setAutoMuteInMeeting($0) }
+            )) {
+                SettingLabel(
+                    title: "开会与录屏自动静音",
+                    detail: store.isMeetingMuted
+                        ? "当前检测到麦克风活跃，已自动保持小态静音，悬停仍可随时查看。"
+                        : "检测到麦克风在会议或录屏中使用时，抑制 10 秒中态自动弹出。"
+                )
             }
         }
     }
