@@ -292,4 +292,187 @@ func runDoubaoRevisionChecks(check: (String, Bool) -> Void) {
         }
         check("doubao: explicit new user restores known turn identity", fresh.poll(root: touched, now: now.addingTimeInterval(20)).first?.sourceEvent == "DoubaoTurn")
     }
+
+    // 9. Doubao 2.40+ cloud Agent mode frontend log lifecycle & boundaries.
+    do {
+        let logBase = base.appendingPathComponent("frontend-logs", isDirectory: true)
+        let emptySessions = base.appendingPathComponent("empty-sessions", isDirectory: true)
+        try? FileManager.default.createDirectory(at: logBase, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: emptySessions, withIntermediateDirectories: true)
+
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = .current
+        let comps = cal.dateComponents([.year, .month, .day], from: now)
+        let logName = String(format: "saman_frontend_%04d.%02d%02d.0.log", comps.year ?? 2026, comps.month ?? 12, comps.day ?? 27)
+        let logURL = logBase.appendingPathComponent(logName)
+
+        func fmtTS(_ date: Date) -> String {
+            let c = cal.dateComponents([.month, .day, .hour, .minute, .second], from: date)
+            return String(format: "%02d%02d/%02d%02d%02d.123456", c.month ?? 1, c.day ?? 1, c.hour ?? 0, c.minute ?? 0, c.second ?? 0)
+        }
+        func logLine(at date: Date, eventName: String, meta: [String: Any], message: String = "telemetry") -> String {
+            let payload: [String: Any] = [
+                "version": 1, "type": "event", "level": "info",
+                "message": message, "eventName": eventName, "meta": meta
+            ]
+            let json = String(data: try! JSONSerialization.data(withJSONObject: payload), encoding: .utf8)!
+            return "[93226:14090845:\(fmtTS(date)):INFO:FRONTEND(0)] [neotix] [office-api-logger] \"[webview][unknown][flow-web][logifier-report]: \(json)\", source:  (0)\n"
+        }
+        func appendLog(_ text: String) {
+            if !FileManager.default.fileExists(atPath: logURL.path) {
+                try? text.write(to: logURL, atomically: true, encoding: .utf8)
+                return
+            }
+            if let handle = try? FileHandle(forWritingTo: logURL) {
+                defer { try? handle.close() }
+                _ = try? handle.seekToEnd()
+                try? handle.write(contentsOf: Data(text.utf8))
+            }
+        }
+
+        // Cold launch ignores old Agent turns older than adoptAfter (600s) and ignores regular chats.
+        let coldAt = now.addingTimeInterval(-1_800)
+        appendLog(logLine(at: coldAt, eventName: "on_message_session_start", meta: [
+            "conversation_id": "38450000000000001", "chat_session_id": "cold-turn-1",
+            "agent_mode": 1, "mode_type": "work_task", "general_agent": "0",
+            "computer_type": "cloud", "model_name": "DeepSeek V4.1 Flash"
+        ]))
+        appendLog(logLine(at: coldAt.addingTimeInterval(15), eventName: "on_message_session_end", meta: [
+            "conversation_id": "38450000000000001", "chat_session_id": "cold-turn-1",
+            "agent_mode": 1, "mode_type": "work_task", "general_agent": "1",
+            "session_success": "1", "agent_error": "0", "cancel_source": ""
+        ]))
+        appendLog(logLine(at: now.addingTimeInterval(-10), eventName: "on_message_session_start", meta: [
+            "conversation_id": "60241608706", "chat_session_id": "regular-chat-1",
+            "mode_type": "fast", "general_agent": "0", "model_name": "快速"
+        ]))
+        appendLog(logLine(at: now.addingTimeInterval(-5), eventName: "on_message_session_end", meta: [
+            "conversation_id": "60241608706", "chat_session_id": "regular-chat-1",
+            "mode_type": "fast", "general_agent": "0", "session_success": "1", "agent_error": "0", "cancel_source": ""
+        ]))
+
+        var tracker = DoubaoTracker()
+        let initial = tracker.poll(root: emptySessions, logDirectory: logBase, now: now)
+        check("doubao 2.40+: cold old turn and regular chat are ignored", initial.isEmpty)
+
+        // Live cloud Agent turn: start -> receiving -> update -> completed (with model name & zero content leakage).
+        let secretPrompt = "绝不外传云端私密文案-8b2d"
+        let tStart = now.addingTimeInterval(-20)
+        appendLog(logLine(at: tStart, eventName: "on_message_session_start", meta: [
+            "conversation_id": "38453551167575298", "chat_session_id": "live-turn-1",
+            "agent_mode": 1, "mode_type": "work_task", "general_agent": "0",
+            "computer_type": "cloud", "model_name": "DeepSeek V4.1 Flash",
+            "content": secretPrompt
+        ], message: secretPrompt))
+        let started = tracker.poll(root: emptySessions, logDirectory: logBase, now: now)
+        let startedEvent = started.first
+        let startedSerialized = "\(startedEvent?.title ?? "")|\(startedEvent?.detail ?? "")|\(startedEvent?.model ?? "")|\(startedEvent?.sessionID ?? "")|\(startedEvent?.turnID ?? "")"
+        check("doubao 2.40+: cloud agent start enters running with model name",
+              started.count == 1 && startedEvent?.status == .running && startedEvent?.sourceEvent == "DoubaoTurn" && startedEvent?.model == "DeepSeek V4.1 Flash")
+        check("doubao 2.40+: frontend log content never leaks into event",
+              !startedSerialized.contains(secretPrompt))
+        check("doubao 2.40+: unchanged log emits nothing on repeat poll",
+              tracker.poll(root: emptySessions, logDirectory: logBase, now: now).isEmpty)
+
+        // Receiving + partial line resilience (half-written line without newline is buffered safely).
+        let recvLine = logLine(at: now.addingTimeInterval(-10), eventName: "on_message_receiving_start", meta: [
+            "conversation_id": "38453551167575298", "chat_session_id": "live-turn-1",
+            "agent_mode": 1, "mode_type": "work_task", "general_agent": "1"
+        ])
+        let splitIdx = recvLine.index(recvLine.startIndex, offsetBy: recvLine.count / 2)
+        appendLog(String(recvLine[..<splitIdx]))
+        check("doubao 2.40+: incomplete trailing log line is held until newline arrives",
+              tracker.poll(root: emptySessions, logDirectory: logBase, now: now).isEmpty)
+        appendLog(String(recvLine[splitIdx...]))
+        let receiving = tracker.poll(root: emptySessions, logDirectory: logBase, now: now)
+        check("doubao 2.40+: completing the line transitions to replying with stable identity",
+              receiving.count == 1 && receiving.first?.id == startedEvent?.id && receiving.first?.detail == "正在回复")
+
+        // Real completion signal finishes the same task ID cleanly.
+        appendLog(logLine(at: now.addingTimeInterval(-2), eventName: "on_message_session_end", meta: [
+            "conversation_id": "38453551167575298", "chat_session_id": "live-turn-1",
+            "agent_mode": 1, "mode_type": "work_task", "general_agent": "1",
+            "model_name": "DeepSeek V4.1 Flash",
+            "session_success": "1", "agent_error": "0", "cancel_source": ""
+        ]))
+        let finished = tracker.poll(root: emptySessions, logDirectory: logBase, now: now)
+        check("doubao 2.40+: on_message_session_end completes the same turn",
+              finished.count == 1 && finished.first?.id == startedEvent?.id && finished.first?.status == .completed && finished.first?.sourceEvent == "DoubaoStop")
+
+        // Resume task: general_agent starts "0" and turns "1" on receiving_start; session_success "0" reports unknown, never completed.
+        appendLog(logLine(at: now.addingTimeInterval(-8), eventName: "on_message_session_start", meta: [
+            "conversation_id": "38453551167575299", "chat_session_id": "resume-turn-1",
+            "general_agent": "0", "chat_session_scene": "resume_task"
+        ]))
+        check("doubao 2.40+: unconfirmed resume_task waits until general_agent=1",
+              tracker.poll(root: emptySessions, logDirectory: logBase, now: now).isEmpty)
+        appendLog(logLine(at: now.addingTimeInterval(-6), eventName: "on_message_receiving_start", meta: [
+            "conversation_id": "38453551167575299", "chat_session_id": "resume-turn-1",
+            "general_agent": "1", "chat_session_scene": "resume_task"
+        ]))
+        let resumed = tracker.poll(root: emptySessions, logDirectory: logBase, now: now)
+        check("doubao 2.40+: resume_task activates once general_agent=1 arrives",
+              resumed.count == 1 && resumed.first?.status == .running)
+        appendLog(logLine(at: now.addingTimeInterval(-1), eventName: "on_message_session_end", meta: [
+            "conversation_id": "38453551167575299", "chat_session_id": "resume-turn-1",
+            "general_agent": "1", "session_success": "0", "agent_error": "0", "cancel_source": ""
+        ]))
+        let unknownEnd = tracker.poll(root: emptySessions, logDirectory: logBase, now: now)
+        check("doubao 2.40+: session_success=0 without explicit error reports unknown, never completed",
+              unknownEnd.count == 1 && unknownEnd.first?.status == .cancelled && unknownEnd.first?.sourceEvent == "DoubaoAbandoned")
+
+        // Cancel & error end states map honestly.
+        appendLog(logLine(at: now, eventName: "on_message_session_start", meta: [
+            "conversation_id": "38453551167575298", "chat_session_id": "cancel-turn-2",
+            "agent_mode": 1, "mode_type": "work_task"
+        ]))
+        _ = tracker.poll(root: emptySessions, logDirectory: logBase, now: now)
+        appendLog(logLine(at: now.addingTimeInterval(1), eventName: "on_message_session_end", meta: [
+            "conversation_id": "38453551167575298", "chat_session_id": "cancel-turn-2",
+            "agent_mode": 1, "session_success": "0", "agent_error": "0", "cancel_source": "user_stop"
+        ]))
+        let cancelled = tracker.poll(root: emptySessions, logDirectory: logBase, now: now.addingTimeInterval(1))
+        check("doubao 2.40+: cancel_source reports cancelled",
+              cancelled.count == 1 && cancelled.first?.status == .cancelled && cancelled.first?.sourceEvent == "DoubaoCancel")
+
+        appendLog(logLine(at: now.addingTimeInterval(2), eventName: "on_message_session_start", meta: [
+            "conversation_id": "38453551167575298", "chat_session_id": "error-turn-3",
+            "agent_mode": 1, "mode_type": "work_task"
+        ]))
+        _ = tracker.poll(root: emptySessions, logDirectory: logBase, now: now.addingTimeInterval(2))
+        appendLog(logLine(at: now.addingTimeInterval(3), eventName: "on_message_session_end", meta: [
+            "conversation_id": "38453551167575298", "chat_session_id": "error-turn-3",
+            "agent_mode": 1, "session_success": "0", "agent_error": "1", "cancel_source": ""
+        ]))
+        let errored = tracker.poll(root: emptySessions, logDirectory: logBase, now: now.addingTimeInterval(3))
+        check("doubao 2.40+: agent_error=1 reports failed",
+              errored.count == 1 && errored.first?.status == .failed && errored.first?.sourceEvent == "DoubaoError")
+
+        // Stale running turn becomes unknown (DoubaoSilent) after staleAfter, never completed.
+        appendLog(logLine(at: now.addingTimeInterval(4), eventName: "on_message_session_start", meta: [
+            "conversation_id": "38453551167575298", "chat_session_id": "stale-turn-4",
+            "agent_mode": 1, "mode_type": "work_task"
+        ]))
+        _ = tracker.poll(root: emptySessions, logDirectory: logBase, now: now.addingTimeInterval(4))
+        let stale = tracker.poll(root: emptySessions, logDirectory: logBase, now: now.addingTimeInterval(300))
+        check("doubao 2.40+: silent in-flight turn becomes unknown, never completed",
+              stale.count == 1 && stale.first?.status == .running && stale.first?.sourceEvent == "DoubaoSilent")
+
+        // Coexistence deduplication: when an active local trajectory.jsonl exists for the same conversation,
+        // the frontend log does not emit a duplicate event.
+        let coexSessions = base.appendingPathComponent("coex-sessions", isDirectory: true)
+        _ = write(coexSessions, session: "38453551167575300", agent: "m_main", rows: [user(), assistant(tool: "Bash")], age: 2, now: now)
+        let coexLogs = base.appendingPathComponent("coex-logs", isDirectory: true)
+        try? FileManager.default.createDirectory(at: coexLogs, withIntermediateDirectories: true)
+        let coexLogFile = coexLogs.appendingPathComponent(logName)
+        let coexLine = logLine(at: now.addingTimeInterval(-2), eventName: "on_message_session_start", meta: [
+            "conversation_id": "38453551167575300", "chat_session_id": "local-coex-turn",
+            "agent_mode": 1, "mode_type": "work_task", "computer_type": "local"
+        ])
+        try? coexLine.write(to: coexLogFile, atomically: true, encoding: .utf8)
+        var coexTracker = DoubaoTracker()
+        let coexEvents = coexTracker.poll(root: coexSessions, logDirectory: coexLogs, now: now)
+        check("doubao 2.40+: active local trajectory suppresses duplicate frontend log row",
+              coexEvents.count == 1 && coexEvents.first?.detail?.contains("执行命令") == true)
+    }
 }

@@ -331,12 +331,18 @@ public struct DoubaoTracker: Sendable {
         let observation: DoubaoTrajectory.Observation?
     }
     private var files: [URL: Cached] = [:]
+    private var frontendLogTracker = DoubaoFrontendLogTracker()
 
     public init() {}
 
-    public mutating func poll(root: URL = DoubaoTrajectory.defaultRoot, now: Date = Date()) -> [AgentEvent] {
+    public mutating func poll(
+        root: URL = DoubaoTrajectory.defaultRoot,
+        logDirectory: URL? = nil,
+        now: Date = Date()
+    ) -> [AgentEvent] {
         var changed: [AgentEvent] = []
         var alive: Set<String> = []
+        var activeTrajectorySessions: Set<String> = []
         let groups = DoubaoTrajectory.sessionFiles(root: root)
         let aliveFiles = Set(groups.flatMap { $0 })
         for group in groups {
@@ -385,6 +391,9 @@ public struct DoubaoTracker: Sendable {
             // quiet" can become "3 minutes quiet" and eventually be abandoned.
             // Capped: once abandoned there is nothing left to say.
             let quiet = now.timeIntervalSince(observation.modifiedAt)
+            if quiet <= DoubaoTrajectory.adoptAfter {
+                activeTrajectorySessions.insert(key)
+            }
             let cap = Int(DoubaoTrajectory.abandonAfter / 60)
             let ended = DoubaoTrajectory.phase(of: observation, now: now) == .finished
             let quietBucket = ended ? 0 : min(Int(quiet / 60), cap)
@@ -401,6 +410,17 @@ public struct DoubaoTracker: Sendable {
         }
         seen = seen.filter { alive.contains($0.key) }
         files = files.filter { aliveFiles.contains($0.key) }
+
+        // Only consult the live Doubao frontend log automatically when polling
+        // the real default root (isolated tests pass custom roots explicitly).
+        let effectiveLogDir = logDirectory ?? (root == DoubaoTrajectory.defaultRoot ? DoubaoFrontendLog.defaultDirectory : nil)
+        if let effectiveLogDir {
+            changed.append(contentsOf: frontendLogTracker.poll(
+                directory: effectiveLogDir,
+                suppressedConversations: activeTrajectorySessions,
+                now: now
+            ))
+        }
         return changed
     }
 }

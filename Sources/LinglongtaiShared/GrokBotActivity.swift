@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Read-only observer for the Grok Bot desktop app.
@@ -87,8 +88,10 @@ public enum GrokBotActivity {
 
     // MARK: - Discovery
 
-    /// Persistence file names are base32 (RFC 4648, lowercase, unpadded) of a
-    /// storage key such as `sand.client.slice.account.<id>.transcript.replicas.<agent>`.
+    /// Legacy `.blob` files encode the storage key in base32 (RFC 4648,
+    /// lowercase, unpadded) in the file name. Newer Grok Bot 1.15+ `.kblob`
+    /// files hash the file name and write the JSON-encoded key on line 1
+    /// followed by a newline and the JSON replica body.
     static func decodeKey(_ fileName: String) -> String? {
         guard fileName.hasSuffix(".blob") else { return nil }
         let alphabet = Array("abcdefghijklmnopqrstuvwxyz234567")
@@ -109,27 +112,82 @@ public enum GrokBotActivity {
         return String(bytes: bytes, encoding: .utf8)
     }
 
+    /// Reads only line 1 (up to 1 KiB) of a `.kblob` file to recover its key
+    /// without loading or inspecting message contents during discovery.
+    static func readKblobKey(at url: URL) -> String? {
+        guard url.lastPathComponent.hasSuffix(".kblob") else { return nil }
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0,
+              (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_uid == getuid() else { return nil }
+        var header = Data(count: 1024)
+        let bytesRead = header.withUnsafeMutableBytes { pread(fd, $0.baseAddress, 1024, 0) }
+        guard bytesRead > 2 else { return nil }
+        let slice = header.prefix(bytesRead)
+        guard let newline = slice.firstIndex(of: 0x0A) else { return nil }
+        var firstLine = slice[slice.startIndex..<newline]
+        if firstLine.last == 0x0D { firstLine = firstLine.dropLast() }
+        return (try? JSONSerialization.jsonObject(with: Data(firstLine), options: [.fragmentsAllowed])) as? String
+    }
+
+    /// Extracts the JSON replica body from either a legacy `.blob` (raw JSON)
+    /// or a 1.15+ `.kblob` (JSON-quoted key line + `\n` + JSON body).
+    static func payloadData(from raw: Data) -> Data {
+        var index = raw.startIndex
+        while index < raw.endIndex && (raw[index] == 0x20 || raw[index] == 0x09 || raw[index] == 0x0A || raw[index] == 0x0D) {
+            index = raw.index(after: index)
+        }
+        guard index < raw.endIndex, raw[index] == 0x22 else { return raw }
+        guard let newline = raw[index...].firstIndex(of: 0x0A) else { return Data() }
+        let bodyStart = raw.index(after: newline)
+        return bodyStart < raw.endIndex ? Data(raw[bodyStart...]) : Data()
+    }
+
     /// Conversation replicas, newest first. The session key is the agent id,
-    /// which is a UUID and carries no user content.
+    /// which is a UUID and carries no user content. Deduplicates by agent id so
+    /// a migrated `.kblob` always wins over an older `.blob` for the same chat.
     public static func transcriptFiles(root: URL = defaultRoot) -> [(key: String, url: URL)] {
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: root.path) else { return [] }
-        var found: [(String, URL, Date)] = []
+        var bestByAgent: [String: (url: URL, date: Date, isKblob: Bool)] = [:]
         for name in names {
-            guard let key = decodeKey(name), let range = key.range(of: transcriptMarker) else { continue }
+            let url = root.appendingPathComponent(name)
+            let isKblob = name.hasSuffix(".kblob")
+            let key: String?
+            if isKblob {
+                key = readKblobKey(at: url)
+            } else if name.hasSuffix(".blob") {
+                key = decodeKey(name)
+            } else {
+                continue
+            }
+            guard let key, let range = key.range(of: transcriptMarker) else { continue }
             let agent = String(key[range.upperBound...])
             guard UUID(uuidString: agent) != nil else { continue }
-            let url = root.appendingPathComponent(name)
             let date = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
-            found.append((agent, url, date))
+            if let existing = bestByAgent[agent] {
+                if date > existing.date || (date == existing.date && isKblob && !existing.isKblob) {
+                    bestByAgent[agent] = (url, date, isKblob)
+                }
+            } else {
+                bestByAgent[agent] = (url, date, isKblob)
+            }
         }
-        return found.sorted { $0.2 == $1.2 ? $0.0 < $1.0 : $0.2 > $1.2 }.map { ($0.0, $0.1) }
+        return bestByAgent
+            .map { (agent: $0.key, url: $0.value.url, date: $0.value.date) }
+            .sorted { $0.date == $1.date ? $0.agent < $1.agent : $0.date > $1.date }
+            .map { ($0.agent, $0.url) }
     }
 
     // MARK: - Parsing
 
     public static func observation(sessionKey: String, data: Data) -> Observation? {
-        guard data.count <= maxFileBytes,
-              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+        guard data.count <= maxFileBytes else { return nil }
+        let payload = payloadData(from: data)
+        guard !payload.isEmpty,
+              let root = try? JSONSerialization.jsonObject(with: payload) as? [String: Any],
               let value = root["value"] as? [String: Any],
               let entries = value["entries"] as? [[String: Any]] else { return nil }
         guard let userIndex = entries.lastIndex(where: {

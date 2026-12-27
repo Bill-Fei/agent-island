@@ -68,6 +68,62 @@ func runGrokBotRevisionChecks(check: (String, Bool) -> Void) {
     var tracker = GrokBotTracker()
     let first = tracker.poll(root: base, now: now)
     check("grok: tracker reports a live turn once", first.count == 1 && first.first?.status == .running && tracker.poll(root: base, now: now).isEmpty)
+
+    // Grok Bot 1.15+ `.kblob` persistence format: JSON-quoted key on line 1 + `\n` + replica JSON.
+    let kblobDir = FileManager.default.temporaryDirectory.appendingPathComponent("linglongtai-grok-kblob-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: kblobDir) }
+    try? FileManager.default.createDirectory(at: kblobDir, withIntermediateDirectories: true)
+
+    func makeKblob(key: String, body: Data) -> Data {
+        let header = try! JSONSerialization.data(withJSONObject: key, options: [.fragmentsAllowed])
+        var out = Data()
+        out.append(header)
+        out.append(0x0A)
+        out.append(body)
+        return out
+    }
+
+    let kAgentID = "b21cbdf5-c899-4516-91c6-78ae6c4576b6"
+    let kKey = "sand.client.slice.account.google_oauth2_12345.transcript.replicas.\(kAgentID)"
+    let kURL = kblobDir.appendingPathComponent("vcxt2jkrcw2yo6ja75purgepwtlpeuj3j32asmo62nbsxr2zz2oa.kblob")
+    try? makeKblob(key: kKey, body: replica([user("ku1", age: 6)])).write(to: kURL)
+    try? makeKblob(key: "sand.client.slice.account.google_oauth2_12345.roster.last-roster", body: Data("{\"schemaVersion\":1,\"value\":{}}".utf8))
+        .write(to: kblobDir.appendingPathComponent("efq4onb2rabiwwn74cnoqfmhxaxxj6cupqqt5aka5uvg3e5meiya.kblob"))
+    // Half-written `.kblob` with no newline must be ignored safely.
+    try? Data("\"\(kKey)\"".utf8).write(to: kblobDir.appendingPathComponent("truncated.kblob"))
+
+    let kFiles = GrokBotActivity.transcriptFiles(root: kblobDir)
+    check("grok 1.15+: .kblob transcript discovered by header key and non-transcript ignored",
+          kFiles.count == 1 && kFiles.first?.key == kAgentID)
+
+    var kTracker = GrokBotTracker()
+    let kStart = kTracker.poll(root: kblobDir, now: now)
+    let kStartEncoded = String(data: (try? JSONEncoder().encode(kStart.first)) ?? Data(), encoding: .utf8) ?? ""
+    check("grok 1.15+: .kblob live turn enters running cleanly",
+          kStart.count == 1 && kStart.first?.status == .running && kStart.first?.sourceEvent == "GrokBotTurn")
+    check("grok 1.15+: .kblob account id and message text never leak",
+          !kStartEncoded.contains("google_oauth2") && !kStartEncoded.contains("私密"))
+
+    // Reply settles into completed for the exact same task ID.
+    try? makeKblob(key: kKey, body: replica([user("ku1", age: 90), reply(age: 60)])).write(to: kURL)
+    try? FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(2)], ofItemAtPath: kURL.path)
+    let kDone = kTracker.poll(root: kblobDir, now: now.addingTimeInterval(2))
+    check("grok 1.15+: .kblob settled reply completes the same turn",
+          kDone.count == 1 && kDone.first?.id == kStart.first?.id && kDone.first?.status == .completed && kDone.first?.sourceEvent == "GrokBotStop")
+
+    // Deduplication: if both legacy `.blob` and newer `.kblob` exist for the same agent UUID, `.kblob` wins once.
+    let dedupDir = FileManager.default.temporaryDirectory.appendingPathComponent("linglongtai-grok-dedup-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: dedupDir) }
+    try? FileManager.default.createDirectory(at: dedupDir, withIntermediateDirectories: true)
+    let oldBlob = dedupDir.appendingPathComponent(name + ".blob")
+    let newKblob = dedupDir.appendingPathComponent("jjon5s7vwxjz5uf3sllvfdq6x2l2osc7dall6wrme3n6zucxl33q.kblob")
+    try? replica([user("u-old", age: 300)]).write(to: oldBlob)
+    try? FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-300)], ofItemAtPath: oldBlob.path)
+    try? makeKblob(key: key, body: replica([user("u-new", age: 5)])).write(to: newKblob)
+    try? FileManager.default.setAttributes([.modificationDate: now], ofItemAtPath: newKblob.path)
+    let dedupFiles = GrokBotActivity.transcriptFiles(root: dedupDir)
+    check("grok 1.15+: duplicate agent UUID prefers newer .kblob over legacy .blob",
+          dedupFiles.count == 1 && dedupFiles.first?.url.lastPathComponent.hasSuffix(".kblob") == true)
 }
 
 private extension String {
