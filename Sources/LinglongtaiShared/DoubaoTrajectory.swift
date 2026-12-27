@@ -114,14 +114,14 @@ public enum DoubaoTrajectory {
     // MARK: - Parsing
 
     /// Reads only the tail and returns rows with their absolute byte offsets.
-    static func tailRows(at url: URL, budget: Int = tailByteBudget) -> (rows: [(offset: UInt64, text: String)], partial: Bool) {
-        guard let handle = FileHandle(forReadingAtPath: url.path) else { return ([], true) }
+    static func tailRows(at url: URL, budget: Int = tailByteBudget) -> (rows: [(offset: UInt64, text: String)], partial: Bool, startOffset: UInt64) {
+        guard let handle = FileHandle(forReadingAtPath: url.path) else { return ([], true, 0) }
         defer { try? handle.close() }
         let size = (try? handle.seekToEnd()) ?? 0
-        guard size > 0 else { return ([], true) }
+        guard size > 0 else { return ([], true, 0) }
         var start = UInt64(max(0, Int(size) - budget))
-        guard (try? handle.seek(toOffset: start)) != nil else { return ([], true) }
-        guard var bytes = try? handle.read(upToCount: Int(size - start)), !bytes.isEmpty else { return ([], true) }
+        guard (try? handle.seek(toOffset: start)) != nil else { return ([], true, start) }
+        guard var bytes = try? handle.read(upToCount: Int(size - start)), !bytes.isEmpty else { return ([], true, start) }
         let partial = bytes.last != 0x0A
         // A tail slice starts mid-row and may start mid-character; drop both.
         if start > 0, let first = bytes.firstIndex(of: 0x0A) {
@@ -129,9 +129,9 @@ public enum DoubaoTrajectory {
             bytes = Data(bytes[bytes.index(after: first)...])
         }
         // Likewise the final row may be half-written; keep up to its newline.
-        guard let last = bytes.lastIndex(of: 0x0A) else { return ([], true) }
+        guard let last = bytes.lastIndex(of: 0x0A) else { return ([], true, start) }
         bytes = Data(bytes[...last])
-        guard let text = String(data: bytes, encoding: .utf8) else { return ([], true) }
+        guard let text = String(data: bytes, encoding: .utf8) else { return ([], true, start) }
         var rows: [(UInt64, String)] = []
         var offset = start
         for piece in text.split(separator: "\n", omittingEmptySubsequences: false) {
@@ -139,7 +139,7 @@ public enum DoubaoTrajectory {
             if !row.isEmpty { rows.append((offset, row)) }
             offset += UInt64(row.utf8.count) + 1
         }
-        return (rows, partial)
+        return (rows, partial, start)
     }
 
     public static func observation(sessionKey: String, url: URL) -> Observation? {
@@ -183,10 +183,17 @@ public enum DoubaoTrajectory {
             }
         }
         guard let lastRole else { return nil }
+        // Doubao 2.40+ local Agent mode omits the leading `role: "user"` row for Turn 1
+        // (row 0 starts directly with `role: "assistant"`), writing `role: "user"` only
+        // from Turn 2 onward. When we read from byte offset 0, Turn 1's identity is
+        // unambiguously offset "0"; only a truncated tail (`startOffset > 0`) without a
+        // visible user row has uncertain turn identity.
+        let implicitInitialTurn = !hasUserRow && tail.startOffset == 0 && (lastRole == "assistant" || lastRole == "tool")
         return Observation(sessionKey: sessionKey, turnKey: turnKey, lastRole: lastRole,
                             lastToolName: lastTool, modifiedAt: modifiedAt,
                             hasToolCalls: hasToolCalls, uncertainTail: tail.partial || invalidLastRow || malformedCalls,
-                            lastRowOffset: lastRowOffset, hasUserRow: hasUserRow, identityUncertain: !hasUserRow)
+                            lastRowOffset: lastRowOffset, hasUserRow: hasUserRow,
+                            identityUncertain: !hasUserRow && !implicitInitialTurn)
     }
 
     public static func phase(of observation: Observation, now: Date) -> Phase {
@@ -391,7 +398,7 @@ public struct DoubaoTracker: Sendable {
             // quiet" can become "3 minutes quiet" and eventually be abandoned.
             // Capped: once abandoned there is nothing left to say.
             let quiet = now.timeIntervalSince(observation.modifiedAt)
-            if quiet <= DoubaoTrajectory.adoptAfter {
+            if quiet <= DoubaoTrajectory.adoptAfter && !observation.identityUncertain && !observation.uncertainTail {
                 activeTrajectorySessions.insert(key)
             }
             let cap = Int(DoubaoTrajectory.abandonAfter / 60)

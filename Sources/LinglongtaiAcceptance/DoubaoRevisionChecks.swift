@@ -474,5 +474,63 @@ func runDoubaoRevisionChecks(check: (String, Bool) -> Void) {
         let coexEvents = coexTracker.poll(root: coexSessions, logDirectory: coexLogs, now: now)
         check("doubao 2.40+: active local trajectory suppresses duplicate frontend log row",
               coexEvents.count == 1 && coexEvents.first?.detail?.contains("执行命令") == true)
+
+        // Regression: Doubao 2.40+ local Agent Turn 1 omits leading `role: "user"` in trajectory.jsonl
+        // (row 0 begins at offset 0 with `role: "assistant"`). Turn 1 must report running/completed
+        // cleanly, and Turn 2 (with `role: "user"`) must receive a distinct turnID.
+        let turn1Sessions = base.appendingPathComponent("turn1-no-user-sessions", isDirectory: true)
+        let turn1File = write(turn1Sessions, session: "38462265738415618", agent: "m_0cwruJayaEG",
+                              rows: [assistant(tool: "Read"), toolResult()], age: 3, now: now)
+        var turn1Tracker = DoubaoTracker()
+        let turn1Running = turn1Tracker.poll(root: turn1Sessions, logDirectory: emptySessions, now: now)
+        check("doubao 2.40+: Turn 1 local trajectory without leading user row reports running, not DoubaoSilent",
+              turn1Running.count == 1 &&
+              turn1Running.first?.status == .running &&
+              turn1Running.first?.sourceEvent == "DoubaoTurn" &&
+              turn1Running.first?.detail?.contains("读取文件") == true)
+
+        _ = write(turn1Sessions, session: "38462265738415618", agent: "m_0cwruJayaEG",
+                  rows: [assistant(tool: "Read"), toolResult(), assistant()], age: 1, now: now)
+        let turn1Finished = turn1Tracker.poll(root: turn1Sessions, logDirectory: emptySessions, now: now)
+        check("doubao 2.40+: Turn 1 without leading user row completes with same task identity",
+              turn1Finished.count == 1 &&
+              turn1Finished.first?.status == .completed &&
+              turn1Finished.first?.sourceEvent == "DoubaoStop" &&
+              turn1Finished.first?.id == turn1Running.first?.id)
+
+        _ = write(turn1Sessions, session: "38462265738415618", agent: "m_0cwruJayaEG",
+                  rows: [assistant(tool: "Read"), toolResult(), assistant(), user(), assistant(tool: "Bash")], age: 0, now: now)
+        let turn2Running = turn1Tracker.poll(root: turn1Sessions, logDirectory: emptySessions, now: now)
+        check("doubao 2.40+: Turn 2 user row creates distinct turn identity after Turn 1",
+              turn2Running.count == 1 &&
+              turn2Running.first?.status == .running &&
+              turn2Running.first?.turnID != turn1Running.first?.turnID)
+        _ = turn1File
+
+        // Regression: New conversation frontend log with empty conversation_id on start + on_batch_message_receiving_start.
+        let newConvLogs = base.appendingPathComponent("new-conv-logs", isDirectory: true)
+        try? FileManager.default.createDirectory(at: newConvLogs, withIntermediateDirectories: true)
+        let newConvLogFile = newConvLogs.appendingPathComponent(logName)
+        let newConvChunk =
+            logLine(at: now.addingTimeInterval(-6), eventName: "on_message_session_start", meta: [
+                "conversation_id": "", "chat_session_id": "new-conv-turn-1",
+                "agent_mode": 1, "mode_type": "work_task", "general_agent": "0", "model_name": "GLM 5.4"
+            ]) +
+            logLine(at: now.addingTimeInterval(-5), eventName: "on_message_sending_end", meta: [
+                "conversation_id": "38462265738499999", "chat_session_id": "new-conv-turn-1",
+                "general_agent": "0"
+            ]) +
+            logLine(at: now.addingTimeInterval(-4), eventName: "on_batch_message_receiving_start", meta: [
+                "conversation_id": "38462265738499999", "chat_session_id": "new-conv-turn-1",
+                "general_agent": "0"
+            ])
+        try? newConvChunk.write(to: newConvLogFile, atomically: true, encoding: .utf8)
+        var newConvTracker = DoubaoTracker()
+        let newConvEvents = newConvTracker.poll(root: emptySessions, logDirectory: newConvLogs, now: now)
+        check("doubao 2.40+: empty initial conversation_id merges agent mode/model and tracks on_batch_message_receiving_start",
+              newConvEvents.count == 1 &&
+              newConvEvents.first?.status == .running &&
+              newConvEvents.first?.detail == "正在回复" &&
+              newConvEvents.first?.model == "GLM 5.4")
     }
 }

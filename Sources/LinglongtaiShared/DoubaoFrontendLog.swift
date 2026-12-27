@@ -87,6 +87,7 @@ public enum DoubaoFrontendLog {
         "on_message_session_start",
         "on_message_sending_start",
         "on_message_sending_end",
+        "on_batch_message_receiving_start",
         "on_message_receiving_start",
         "on_batch_message_receiving_first_update",
         "on_message_receiving_update",
@@ -394,6 +395,13 @@ public enum DoubaoFrontendLog {
 public struct DoubaoFrontendLogTracker: Sendable {
     private var offsets: [String: off_t] = [:]
     private var sessions: [String: DoubaoFrontendLog.SessionRecord] = [:]
+    private struct PendingSession: Sendable {
+        var isAgentMode: Bool
+        var modelName: String?
+        var startedAt: Date
+        var lastActivityAt: Date
+    }
+    private var pendingSessions: [String: PendingSession] = [:]
     private var seen: [String: String] = [:]
 
     public init() {}
@@ -476,14 +484,30 @@ public struct DoubaoFrontendLogTracker: Sendable {
             applyStageTransition(parsed, to: &existing)
             sessions[key] = existing
         } else {
-            guard let conversationID = parsed.conversationID else { return }
+            guard let conversationID = parsed.conversationID else {
+                // New conversations emit `on_message_session_start` / `on_message_sending_start`
+                // with `conversation_id: ""` ~0.5s before `on_message_sending_end` supplies the ID.
+                var pending = pendingSessions[key] ?? PendingSession(
+                    isAgentMode: parsed.isAgentModeSignal,
+                    modelName: parsed.modelName,
+                    startedAt: parsed.timestamp,
+                    lastActivityAt: parsed.timestamp
+                )
+                if parsed.isAgentModeSignal { pending.isAgentMode = true }
+                if let model = parsed.modelName { pending.modelName = model }
+                if parsed.timestamp < pending.startedAt { pending.startedAt = parsed.timestamp }
+                if parsed.timestamp > pending.lastActivityAt { pending.lastActivityAt = parsed.timestamp }
+                pendingSessions[key] = pending
+                return
+            }
+            let pending = pendingSessions.removeValue(forKey: key)
             var created = DoubaoFrontendLog.SessionRecord(
                 conversationID: conversationID,
                 chatSessionID: key,
-                isAgentMode: parsed.isAgentModeSignal,
-                modelName: parsed.modelName,
-                startedAt: parsed.timestamp,
-                lastActivityAt: parsed.timestamp,
+                isAgentMode: parsed.isAgentModeSignal || (pending?.isAgentMode ?? false),
+                modelName: parsed.modelName ?? pending?.modelName,
+                startedAt: min(parsed.timestamp, pending?.startedAt ?? parsed.timestamp),
+                lastActivityAt: max(parsed.timestamp, pending?.lastActivityAt ?? parsed.timestamp),
                 stage: .sending
             )
             applyStageTransition(parsed, to: &created)
@@ -497,7 +521,7 @@ public struct DoubaoFrontendLogTracker: Sendable {
             if !record.stage.isTerminal && record.stage != .receiving {
                 record.stage = .sending
             }
-        case "on_message_receiving_start", "on_batch_message_receiving_first_update",
+        case "on_batch_message_receiving_start", "on_message_receiving_start", "on_batch_message_receiving_first_update",
              "on_message_receiving_update", "on_message_receiving_end", "on_batch_message_receiving_end":
             if !record.stage.isTerminal {
                 record.stage = .receiving
@@ -520,6 +544,7 @@ public struct DoubaoFrontendLogTracker: Sendable {
     private mutating func pruneSessions(now: Date) {
         let cutoff = now.addingTimeInterval(-86_400)
         sessions = sessions.filter { $0.value.lastActivityAt >= cutoff }
+        pendingSessions = pendingSessions.filter { $0.value.lastActivityAt >= cutoff }
         if sessions.count > DoubaoFrontendLog.maxRetainedSessions {
             let keepKeys = Set(
                 sessions.values
@@ -528,6 +553,15 @@ public struct DoubaoFrontendLogTracker: Sendable {
                     .map(\.chatSessionID)
             )
             sessions = sessions.filter { keepKeys.contains($0.key) }
+        }
+        if pendingSessions.count > 32 {
+            let keepPending = Set(
+                pendingSessions
+                    .sorted { $0.value.lastActivityAt > $1.value.lastActivityAt }
+                    .prefix(32)
+                    .map(\.key)
+            )
+            pendingSessions = pendingSessions.filter { keepPending.contains($0.key) }
         }
     }
 
