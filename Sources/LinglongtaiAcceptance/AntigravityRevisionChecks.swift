@@ -265,4 +265,184 @@ func runAntigravityRevisionChecks(check: (String, Bool) -> Void) {
     var unreadableTracker = AntigravityTracker()
     check("agy: unreadable existing DB skips tick instead of fabricating duplicate turn",
           unreadableTracker.poll(root: unreadableRoot, now: now).isEmpty)
+
+    // Regression 1: Lagging conversation_summaries.last_modified_time (20 min old from previous turn)
+    // while status is RUNNING and steps DB / WAL / transcript.jsonl have fresh activity must report
+    // running (never AntigravitySilent), survive eviction by newer idle chats, and finish monotonically.
+    let lagRoot = multiParent.appendingPathComponent("lag-root", isDirectory: true)
+    let lagConvDir = lagRoot.appendingPathComponent("conversations", isDirectory: true)
+    let lagConvID = "7ce4c18b-c29d-48c9-9238-304eb7b4ccad"
+    let lagLogDir = lagRoot.appendingPathComponent("brain/\(lagConvID)/.system_generated/logs", isDirectory: true)
+    try? FileManager.default.createDirectory(at: lagConvDir, withIntermediateDirectories: true)
+    try? FileManager.default.createDirectory(at: lagLogDir, withIntermediateDirectories: true)
+
+    let staleSummaryTime = isoFormatter.string(from: now.addingTimeInterval(-1_320)) // 22 min ago
+    let recentIdleTime1 = isoFormatter.string(from: now.addingTimeInterval(-10))
+    let recentIdleTime2 = isoFormatter.string(from: now.addingTimeInterval(-20))
+    let recentIdleTime3 = isoFormatter.string(from: now.addingTimeInterval(-30))
+    let recentIdleTime4 = isoFormatter.string(from: now.addingTimeInterval(-40))
+    let lagSumURL = lagRoot.appendingPathComponent("conversation_summaries.db")
+    var lagSumDB: OpaquePointer?
+    if sqlite3_open(lagSumURL.path, &lagSumDB) == SQLITE_OK, let lagSumDB {
+        let sql = """
+        PRAGMA journal_mode=WAL;
+        CREATE TABLE conversation_summaries (
+            conversation_id text PRIMARY KEY,
+            title text NOT NULL DEFAULT '',
+            preview text NOT NULL DEFAULT '',
+            step_count integer NOT NULL DEFAULT 0,
+            last_modified_time datetime NOT NULL,
+            workspace_uris text NOT NULL,
+            status text NOT NULL DEFAULT '',
+            parent_conversation_id text NOT NULL DEFAULT '',
+            nesting_depth integer NOT NULL DEFAULT 0,
+            killed numeric NOT NULL DEFAULT 0,
+            last_user_input_time datetime NOT NULL
+        );
+        INSERT INTO conversation_summaries VALUES ('\(lagConvID)', '滞后时间戳的运行中会话', '', 10, '\(staleSummaryTime)', '', 'CASCADE_RUN_STATUS_RUNNING', '', 0, 0, '\(staleSummaryTime)');
+        INSERT INTO conversation_summaries VALUES ('11111111-1111-1111-1111-111111111111', '较新空闲1', '', 2, '\(recentIdleTime1)', '', 'CASCADE_RUN_STATUS_IDLE', '', 0, 0, '\(recentIdleTime1)');
+        INSERT INTO conversation_summaries VALUES ('22222222-2222-2222-2222-222222222222', '较新空闲2', '', 2, '\(recentIdleTime2)', '', 'CASCADE_RUN_STATUS_IDLE', '', 0, 0, '\(recentIdleTime2)');
+        INSERT INTO conversation_summaries VALUES ('33333333-3333-3333-3333-333333333333', '较新空闲3', '', 2, '\(recentIdleTime3)', '', 'CASCADE_RUN_STATUS_IDLE', '', 0, 0, '\(recentIdleTime3)');
+        INSERT INTO conversation_summaries VALUES ('44444444-4444-4444-4444-444444444444', '较新空闲4', '', 2, '\(recentIdleTime4)', '', 'CASCADE_RUN_STATUS_IDLE', '', 0, 0, '\(recentIdleTime4)');
+        PRAGMA wal_checkpoint(TRUNCATE);
+        """
+        _ = sqlite3_exec(lagSumDB, sql, nil, nil, nil)
+        sqlite3_close(lagSumDB)
+    }
+    // Remove -shm/-wal to simulate closed WAL conversation_summaries.db as well!
+    try? FileManager.default.removeItem(atPath: lagSumURL.path + "-shm")
+    try? FileManager.default.removeItem(atPath: lagSumURL.path + "-wal")
+
+    let lagStepDBURL = lagConvDir.appendingPathComponent("\(lagConvID).db")
+    var lagStepDB: OpaquePointer?
+    if sqlite3_open(lagStepDBURL.path, &lagStepDB) == SQLITE_OK, let lagStepDB {
+        let sql = """
+        CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0, status integer NOT NULL DEFAULT 0);
+        INSERT INTO steps VALUES (591, 14, 3);
+        INSERT INTO steps VALUES (592, 15, 3);
+        INSERT INTO steps VALUES (593, 132, 2);
+        """
+        _ = sqlite3_exec(lagStepDB, sql, nil, nil, nil)
+        sqlite3_close(lagStepDB)
+    }
+    let freshActivityAt = now.addingTimeInterval(-2)
+    let freshTranscriptAt = isoFormatter.string(from: freshActivityAt)
+    let lagTranscriptURL = lagLogDir.appendingPathComponent("transcript.jsonl")
+    let lagTranscript = """
+    {"step_index":591,"type":"USER_INPUT","status":"DONE","created_at":"\(isoFormatter.string(from: now.addingTimeInterval(-94)))"}
+    {"step_index":592,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"\(freshTranscriptAt)","model":"gemini-4-neon-xhigh","tool_calls":[{"name":"run_command"}]}
+    """ + "\n"
+    try? Data(lagTranscript.utf8).write(to: lagTranscriptURL)
+    try? FileManager.default.setAttributes([.modificationDate: freshActivityAt], ofItemAtPath: lagStepDBURL.path)
+    try? FileManager.default.setAttributes([.modificationDate: freshActivityAt], ofItemAtPath: lagTranscriptURL.path)
+
+    var lagTracker = AntigravityTracker()
+    let lagRunningEvents = lagTracker.poll(root: lagRoot, now: now)
+    let lagRunning = lagRunningEvents.first {
+        $0.sessionID == ConversationTitles.sessionKey(provider: .antigravity, rawID: lagConvID)
+    }
+    check("agy: lagging summary timestamp with live transcript/DB reports running and is not evicted by newer idle chats",
+          lagRunning?.status == .running &&
+          lagRunning?.sourceEvent == "AntigravityTurn" &&
+          lagRunning?.detail == "正在执行命令" &&
+          abs((lagRunning?.createdAt?.timeIntervalSince(freshActivityAt)) ?? 999) < 2)
+
+    // Transition same turn to IDLE finished while summary.last_modified_time STILL lags behind!
+    // Remove transcript to verify tracker monotonic timestamp fallback even without transcript created_at.
+    try? FileManager.default.removeItem(at: lagTranscriptURL)
+    if sqlite3_open(lagSumURL.path, &lagSumDB) == SQLITE_OK, let lagSumDB {
+        _ = sqlite3_exec(lagSumDB, "UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE' WHERE conversation_id = '\(lagConvID)';", nil, nil, nil)
+        sqlite3_close(lagSumDB)
+    }
+    if sqlite3_open(lagStepDBURL.path, &lagStepDB) == SQLITE_OK, let lagStepDB {
+        _ = sqlite3_exec(lagStepDB, "UPDATE steps SET status = 3 WHERE idx = 593;", nil, nil, nil)
+        sqlite3_close(lagStepDB)
+    }
+    let lagFinishedEvents = lagTracker.poll(root: lagRoot, now: now.addingTimeInterval(5))
+    let lagFinished = lagFinishedEvents.first {
+        $0.sessionID == ConversationTitles.sessionKey(provider: .antigravity, rawID: lagConvID)
+    }
+    check("agy: completion while summary timestamp lags preserves monotonic createdAt so TaskStore accepts it",
+          lagFinished?.status == .completed &&
+          lagFinished?.sourceEvent == "AntigravityStop" &&
+          (lagFinished?.createdAt ?? .distantPast) >= (lagRunning?.createdAt ?? .distantFuture))
+
+    // Regression 2: Genuinely stalled RUNNING conversation (summary AND step DB AND transcript all stale >= 240s)
+    // must still honestly report AntigravitySilent (unknown), never fabricate running or completed.
+    let stalledRoot = multiParent.appendingPathComponent("stalled-root", isDirectory: true)
+    let stalledConvDir = stalledRoot.appendingPathComponent("conversations", isDirectory: true)
+    let stalledConvID = "88888888-8888-8888-8888-888888888888"
+    let stalledLogDir = stalledRoot.appendingPathComponent("brain/\(stalledConvID)/.system_generated/logs", isDirectory: true)
+    try? FileManager.default.createDirectory(at: stalledConvDir, withIntermediateDirectories: true)
+    try? FileManager.default.createDirectory(at: stalledLogDir, withIntermediateDirectories: true)
+    let stalledAt = now.addingTimeInterval(-360) // 6 min stale (> 240s staleAfter, < 600s adoptAfter)
+    let stalledStr = isoFormatter.string(from: stalledAt)
+    var stalledSumDB: OpaquePointer?
+    if sqlite3_open(stalledRoot.appendingPathComponent("conversation_summaries.db").path, &stalledSumDB) == SQLITE_OK, let stalledSumDB {
+        let sql = """
+        CREATE TABLE conversation_summaries (
+            conversation_id text PRIMARY KEY, title text NOT NULL DEFAULT '', preview text NOT NULL DEFAULT '',
+            step_count integer NOT NULL DEFAULT 0, last_modified_time datetime NOT NULL, workspace_uris text NOT NULL,
+            status text NOT NULL DEFAULT '', parent_conversation_id text NOT NULL DEFAULT '',
+            nesting_depth integer NOT NULL DEFAULT 0, killed numeric NOT NULL DEFAULT 0, last_user_input_time datetime NOT NULL
+        );
+        INSERT INTO conversation_summaries VALUES ('\(stalledConvID)', '停滞会话', '', 3, '\(stalledStr)', '', 'CASCADE_RUN_STATUS_RUNNING', '', 0, 0, '\(stalledStr)');
+        """
+        _ = sqlite3_exec(stalledSumDB, sql, nil, nil, nil)
+        sqlite3_close(stalledSumDB)
+    }
+    let stalledStepURL = stalledConvDir.appendingPathComponent("\(stalledConvID).db")
+    var stalledStepDB: OpaquePointer?
+    if sqlite3_open(stalledStepURL.path, &stalledStepDB) == SQLITE_OK, let stalledStepDB {
+        _ = sqlite3_exec(stalledStepDB, "CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0, status integer NOT NULL DEFAULT 0); INSERT INTO steps VALUES (0, 14, 3); INSERT INTO steps VALUES (1, 132, 2);", nil, nil, nil)
+        sqlite3_close(stalledStepDB)
+    }
+    let stalledTranscriptURL = stalledLogDir.appendingPathComponent("transcript.jsonl")
+    try? Data("{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"\(stalledStr)\"}\n".utf8).write(to: stalledTranscriptURL)
+    try? FileManager.default.setAttributes([.modificationDate: stalledAt], ofItemAtPath: stalledStepURL.path)
+    try? FileManager.default.setAttributes([.modificationDate: stalledAt], ofItemAtPath: stalledTranscriptURL.path)
+    var stalledTracker = AntigravityTracker()
+    let stalledEvents = stalledTracker.poll(root: stalledRoot, now: now)
+    check("agy: genuinely stalled running conversation with stale DB/WAL/transcript still reports AntigravitySilent",
+          stalledEvents.count == 1 && stalledEvents.first?.sourceEvent == "AntigravitySilent")
+
+    // Regression 3: Closed WAL conversation_summaries.db (without -shm/-wal) alongside an open empty CLI DB
+    // must still resolve real Antigravity display titles instead of returning empty `[:]` and wiping UI titles.
+    let closedWalSumURL = multiParent.appendingPathComponent("closed_wal_summaries.db")
+    var closedWalDB: OpaquePointer?
+    if sqlite3_open(closedWalSumURL.path, &closedWalDB) == SQLITE_OK, let closedWalDB {
+        let sql = """
+        PRAGMA journal_mode=WAL;
+        CREATE TABLE conversation_summaries (
+            conversation_id text PRIMARY KEY, title text NOT NULL DEFAULT '', preview text NOT NULL DEFAULT '',
+            step_count integer NOT NULL DEFAULT 0, last_modified_time datetime NOT NULL, workspace_uris text NOT NULL,
+            status text NOT NULL DEFAULT '', parent_conversation_id text NOT NULL DEFAULT '',
+            nesting_depth integer NOT NULL DEFAULT 0, killed numeric NOT NULL DEFAULT 0, last_user_input_time datetime NOT NULL
+        );
+        INSERT INTO conversation_summaries VALUES ('\(lagConvID)', '闭环 WAL 标题恢复', '', 5, '\(recentIdleTime1)', '', 'CASCADE_RUN_STATUS_IDLE', '', 0, 0, '\(recentIdleTime1)');
+        PRAGMA wal_checkpoint(TRUNCATE);
+        """
+        _ = sqlite3_exec(closedWalDB, sql, nil, nil, nil)
+        sqlite3_close(closedWalDB)
+    }
+    try? FileManager.default.removeItem(atPath: closedWalSumURL.path + "-shm")
+    try? FileManager.default.removeItem(atPath: closedWalSumURL.path + "-wal")
+    let emptyCLISumURL = multiParent.appendingPathComponent("empty_cli_summaries.db")
+    var emptyCLIDB: OpaquePointer?
+    if sqlite3_open(emptyCLISumURL.path, &emptyCLIDB) == SQLITE_OK, let emptyCLIDB {
+        let sql = """
+        CREATE TABLE conversation_summaries (
+            conversation_id text PRIMARY KEY, title text NOT NULL DEFAULT '', preview text NOT NULL DEFAULT '',
+            step_count integer NOT NULL DEFAULT 0, last_modified_time datetime NOT NULL, workspace_uris text NOT NULL,
+            status text NOT NULL DEFAULT '', parent_conversation_id text NOT NULL DEFAULT '',
+            nesting_depth integer NOT NULL DEFAULT 0, killed numeric NOT NULL DEFAULT 0, last_user_input_time datetime NOT NULL
+        );
+        INSERT INTO conversation_summaries VALUES ('99999999-9999-9999-9999-999999999999', '', '', 2, '\(recentIdleTime1)', '', 'CASCADE_RUN_STATUS_IDLE', '', 0, 0, '\(recentIdleTime1)');
+        """
+        _ = sqlite3_exec(emptyCLIDB, sql, nil, nil, nil)
+        sqlite3_close(emptyCLIDB)
+    }
+    let closedWalTitles = ConversationTitles.antigravitySnapshot(databases: [closedWalSumURL, emptyCLISumURL])
+    check("agy: closed WAL conversation_summaries.db resolves real titles even alongside empty CLI DB",
+          closedWalTitles?[ConversationTitles.sessionKey(provider: .antigravity, rawID: lagConvID)] == "闭环 WAL 标题恢复")
 }

@@ -220,6 +220,10 @@ final class UsageDashboardStore: ObservableObject {
         guard !isQAEmpty, !isQADemo, !isSelfTest,
               let id = event.id, let status = event.status,
               let rawAgent = event.agent, let date = event.createdAt else { return }
+        if let source = event.sourceEvent,
+           ["DoubaoSilent", "DoubaoAbandoned", "GrokBotSilent", "AntigravitySilent"].contains(source) {
+            return
+        }
         let kind = AgentKind.resolve(rawAgent)
         guard kind.isPolledLocally else { return }
         let entry = LocalActivityEvent(agent: kind, taskID: id, status: status, timestamp: date)

@@ -389,6 +389,27 @@ enum IslandAppActions {
         usageWindow?.makeKeyAndOrderFront(nil)
     }
 
+    /// Brings an existing Usage Dashboard or Settings window forward if one is
+    /// already open (or minimized in the Dock). Returns false when only the HUD
+    /// notch panel is present so Dock-icon clicks can expand the notch instead.
+    @discardableResult
+    static func bringVisibleWindowToFront() -> Bool {
+        for candidate in [usageWindow, settingsWindow].compactMap({ $0 }) {
+            if candidate.isMiniaturized {
+                NSApp.activate(ignoringOtherApps: true)
+                candidate.deminiaturize(nil)
+                candidate.makeKeyAndOrderFront(nil)
+                return true
+            }
+            if candidate.isVisible {
+                NSApp.activate(ignoringOtherApps: true)
+                candidate.makeKeyAndOrderFront(nil)
+                return true
+            }
+        }
+        return false
+    }
+
     static func quit() { NSApp.terminate(nil) }
 }
 
@@ -405,15 +426,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var onboarding: AlphaOnboardingController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApp.setActivationPolicy(.accessory)
-        if ProcessInfo.processInfo.arguments.contains("--self-test") {
+        let launchArgs = ProcessInfo.processInfo.arguments
+        let isHeadlessRun = launchArgs.contains("--self-test") || launchArgs.contains("--qa-snapshot-dir")
+        NSApp.setActivationPolicy(isHeadlessRun ? .accessory : .regular)
+        if launchArgs.contains("--self-test") {
             TaskStoreAcceptance.run()
             NSApp.terminate(nil)
             return
         }
-        if let snapIndex = ProcessInfo.processInfo.arguments.firstIndex(of: "--qa-snapshot-dir"),
-           ProcessInfo.processInfo.arguments.indices.contains(snapIndex + 1) {
-            let outDir = URL(fileURLWithPath: ProcessInfo.processInfo.arguments[snapIndex + 1], isDirectory: true)
+        if let snapIndex = launchArgs.firstIndex(of: "--qa-snapshot-dir"),
+           launchArgs.indices.contains(snapIndex + 1) {
+            let outDir = URL(fileURLWithPath: launchArgs[snapIndex + 1], isDirectory: true)
             QASnapshotRenderer.captureAll(to: outDir)
             return
         }
@@ -446,6 +469,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if IslandAppActions.bringVisibleWindowToFront() {
+            return false
+        }
+        // Exclude HUDPanel and NSStatusBarWindow (both live at statusBar level
+        // and cannot become main); only count real standard windows such as onboarding.
+        let hasOtherVisibleWindow = sender.windows.contains { window in
+            !(window is HUDPanel) && window.isVisible && window.level == .normal && window.canBecomeMain
+        }
+        if hasOtherVisibleWindow {
+            return true
+        }
+        IslandAppActions.showUsageDashboard()
+        return false
+    }
+
+    func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
+        let menu = NSMenu()
+        let usage = NSMenuItem(title: L("AI 用量复盘…"), action: #selector(showUsageDashboard), keyEquivalent: "")
+        usage.target = self
+        menu.addItem(usage)
+        let details = NSMenuItem(title: L("查看任务"), action: #selector(showTasks), keyEquivalent: "")
+        details.target = self
+        menu.addItem(details)
+        let settings = NSMenuItem(title: L("Agent 灵动岛设置…"), action: #selector(showSettings), keyEquivalent: "")
+        settings.target = self
+        menu.addItem(settings)
+        menu.addItem(.separator())
+        let toggle = NSMenuItem(title: L("显示 / 隐藏 Agent 灵动岛"), action: #selector(toggleHUD), keyEquivalent: "")
+        toggle.target = self
+        menu.addItem(toggle)
+        return menu
     }
 
     private func configureStatusItem() {

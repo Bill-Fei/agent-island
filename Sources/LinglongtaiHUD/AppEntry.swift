@@ -17,6 +17,10 @@ struct LinglongtaiHUDApp: App {
                 Button("查看任务") {
                     NSApp.sendAction(Selector(("showTasks")), to: nil, from: nil)
                 }
+                Button("AI 用量复盘…") {
+                    IslandAppActions.showUsageDashboard()
+                }
+                .keyboardShortcut("u", modifiers: .command)
             }
         }
     }

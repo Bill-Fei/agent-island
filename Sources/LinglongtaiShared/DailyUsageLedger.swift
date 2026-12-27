@@ -892,7 +892,7 @@ public struct DailyUsageLedgerStore: Sendable {
 
     public func appendLocalActivity(_ event: LocalActivityEvent) {
         try? prepare()
-        guard let data = try? Self.makeEncoder().encode(event) else { return }
+        guard let data = try? Self.makeCompactEncoder().encode(event) else { return }
         var line = data
         line.append(0x0A)
         let fd = Darwin.open(localActivityURL.path, O_WRONLY | O_CREAT | O_APPEND, 0o600)
@@ -904,17 +904,64 @@ public struct DailyUsageLedgerStore: Sendable {
     public func readLocalActivities(since cutoff: Date) -> [LocalActivityEvent] {
         guard let data = try? Data(contentsOf: localActivityURL) else { return [] }
         let decoder = Self.makeDecoder()
-        return data.split(separator: 0x0A, omittingEmptySubsequences: true).compactMap { row in
-            guard let ev = try? decoder.decode(LocalActivityEvent.self, from: Data(row)),
-                  ev.timestamp >= cutoff else { return nil }
-            return ev
+        var events: [LocalActivityEvent] = []
+        var buffer = Data()
+        var bufferedLines = 0
+
+        for row in data.split(separator: 0x0A, omittingEmptySubsequences: true) {
+            let rowData = Data(row)
+            // Fast path: standard compact single-line JSONL record.
+            if let ev = try? decoder.decode(LocalActivityEvent.self, from: rowData) {
+                buffer.removeAll(keepingCapacity: true)
+                bufferedLines = 0
+                if ev.timestamp >= cutoff {
+                    events.append(ev)
+                }
+                continue
+            }
+            // Compatibility path: recover legacy pretty-printed multi-line `{ ... }` objects.
+            let trimmed = String(decoding: row, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed == "{" {
+                buffer = rowData
+                bufferedLines = 1
+                continue
+            }
+            if buffer.isEmpty {
+                if trimmed.hasPrefix("{") && !trimmed.hasSuffix("}") {
+                    buffer = rowData
+                    bufferedLines = 1
+                }
+                continue
+            }
+            buffer.append(0x0A)
+            buffer.append(rowData)
+            bufferedLines += 1
+            if trimmed == "}" || trimmed.hasSuffix("}") {
+                if let ev = try? decoder.decode(LocalActivityEvent.self, from: buffer),
+                   ev.timestamp >= cutoff {
+                    events.append(ev)
+                }
+                buffer.removeAll(keepingCapacity: true)
+                bufferedLines = 0
+            } else if bufferedLines >= 32 || buffer.count > 16_384 {
+                buffer.removeAll(keepingCapacity: true)
+                bufferedLines = 0
+            }
         }
+        return events
     }
 
     public static func encodeSanitized(_ record: DailyUsageRecord) throws -> Data {
         var data = try makeEncoder().encode(record)
         data.append(0x0A)
         return data
+    }
+
+    public static func makeCompactEncoder() -> JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        encoder.dateEncodingStrategy = .iso8601
+        return encoder
     }
 
     public static func makeEncoder() -> JSONEncoder {

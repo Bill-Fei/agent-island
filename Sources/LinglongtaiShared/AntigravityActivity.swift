@@ -58,13 +58,14 @@ public enum AntigravityActivity {
         public let killed: Bool
         public let lastModifiedAt: Date
         public let userInputAt: Date?
+        public let liveActivityAt: Date?
         public let userStepIdx: Int
         public let steps: [StepRecord]
         public let toolNamesByStep: [Int: String]
         public let modelName: String?
 
         public var lastActivityAt: Date {
-            max(lastModifiedAt, userInputAt ?? .distantPast)
+            max(max(lastModifiedAt, userInputAt ?? .distantPast), liveActivityAt ?? .distantPast)
         }
 
         public init(
@@ -74,6 +75,7 @@ public enum AntigravityActivity {
             killed: Bool,
             lastModifiedAt: Date,
             userInputAt: Date?,
+            liveActivityAt: Date? = nil,
             userStepIdx: Int,
             steps: [StepRecord],
             toolNamesByStep: [Int: String] = [:],
@@ -85,6 +87,7 @@ public enum AntigravityActivity {
             self.killed = killed
             self.lastModifiedAt = lastModifiedAt
             self.userInputAt = userInputAt
+            self.liveActivityAt = liveActivityAt
             self.userStepIdx = userStepIdx
             self.steps = steps
             self.toolNamesByStep = toolNamesByStep
@@ -280,11 +283,17 @@ public enum AntigravityActivity {
         return "file:\(escaped)?mode=ro&immutable=1"
     }
 
-    private static func openReadOnlyDatabase(
+    enum SQLiteReadOpenResult {
+        case opened(connection: OpaquePointer, statement: OpaquePointer)
+        case transientFailure
+        case unavailable
+    }
+
+    static func openReadOnlyDatabaseResult(
         at dbURL: URL,
         probeSQL: String
-    ) -> (connection: OpaquePointer, statement: OpaquePointer)? {
-        func openAndPrepare(target: String, flags: Int32) -> (OpaquePointer, OpaquePointer, Int32)? {
+    ) -> SQLiteReadOpenResult {
+        func openAndPrepare(target: String, flags: Int32) -> (OpaquePointer, OpaquePointer)? {
             var connection: OpaquePointer?
             let openStatus = sqlite3_open_v2(target, &connection, flags, nil)
             guard openStatus == SQLITE_OK, let conn = connection else {
@@ -295,7 +304,7 @@ public enum AntigravityActivity {
             var statement: OpaquePointer?
             let prepStatus = sqlite3_prepare_v2(conn, probeSQL, -1, &statement, nil)
             if prepStatus == SQLITE_OK, let stmt = statement {
-                return (conn, stmt, SQLITE_OK)
+                return (conn, stmt)
             }
             if let statement { sqlite3_finalize(statement) }
             sqlite3_close(conn)
@@ -304,43 +313,120 @@ public enum AntigravityActivity {
 
         var connection: OpaquePointer?
         let baseFlags = SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX
-        guard sqlite3_open_v2(dbURL.path, &connection, baseFlags, nil) == SQLITE_OK,
-              let conn = connection else {
+        let openStatus = sqlite3_open_v2(dbURL.path, &connection, baseFlags, nil)
+        guard openStatus == SQLITE_OK, let conn = connection else {
             if let connection { sqlite3_close(connection) }
-            return nil
+            if openStatus == SQLITE_BUSY || openStatus == SQLITE_LOCKED {
+                return .transientFailure
+            }
+            return .unavailable
         }
         sqlite3_busy_timeout(conn, 250)
         var statement: OpaquePointer?
         let prepStatus = sqlite3_prepare_v2(conn, probeSQL, -1, &statement, nil)
         if prepStatus == SQLITE_OK, let stmt = statement {
-            return (conn, stmt)
+            return .opened(connection: conn, statement: stmt)
         }
         if let statement { sqlite3_finalize(statement) }
         sqlite3_close(conn)
 
         // Closed WAL databases with no -shm/-wal fail SQLITE_OPEN_READONLY with SQLITE_CANTOPEN/SQLITE_READONLY.
         // Only fall back to immutable=1 when both -wal and -shm are absent so live WAL frames are never skipped.
-        guard (prepStatus == SQLITE_CANTOPEN || prepStatus == SQLITE_READONLY),
-              isClosedWithoutWAL(dbURL),
-              let fallback = openAndPrepare(
-                  target: sqliteReadOnlyURI(for: dbURL),
-                  flags: baseFlags | SQLITE_OPEN_URI
-              ) else {
-            return nil
+        if (prepStatus == SQLITE_CANTOPEN || prepStatus == SQLITE_READONLY),
+           isClosedWithoutWAL(dbURL),
+           let fallback = openAndPrepare(
+               target: sqliteReadOnlyURI(for: dbURL),
+               flags: baseFlags | SQLITE_OPEN_URI
+           ) {
+            return .opened(connection: fallback.0, statement: fallback.1)
         }
-        return (fallback.0, fallback.1)
+        if prepStatus == SQLITE_BUSY || prepStatus == SQLITE_LOCKED || prepStatus == SQLITE_CANTOPEN || prepStatus == SQLITE_READONLY {
+            return .transientFailure
+        }
+        return .unavailable
     }
 
-    static func recentSummaries(in root: URL, limit: Int = 6) -> [SummaryRow] {
+    private static func openReadOnlyDatabase(
+        at dbURL: URL,
+        probeSQL: String
+    ) -> (connection: OpaquePointer, statement: OpaquePointer)? {
+        if case .opened(let conn, let stmt) = openReadOnlyDatabaseResult(at: dbURL, probeSQL: probeSQL) {
+            return (conn, stmt)
+        }
+        return nil
+    }
+
+    static func transcriptURL(root: URL, conversationID: String) -> URL {
+        root.appendingPathComponent("brain", isDirectory: true)
+            .appendingPathComponent(conversationID, isDirectory: true)
+            .appendingPathComponent(".system_generated/logs/transcript.jsonl")
+    }
+
+    /// Reads modification timestamps of active step/transcript files (metadata only,
+    /// no content) so a running turn whose `conversation_summaries.last_modified_time`
+    /// lags behind live WAL writes is not misclassified as silent.
+    static func liveFileActivityDate(root: URL, conversationID: String, now: Date) -> Date? {
+        let dbURL = conversationDBURL(root: root, conversationID: conversationID)
+        let walURL = URL(fileURLWithPath: dbURL.path + "-wal")
+        let logURL = transcriptURL(root: root, conversationID: conversationID)
+        let maxAllowed = now.addingTimeInterval(5)
+        var newest: Date?
+        for url in [dbURL, walURL, logURL] {
+            guard isSafeRegularFile(url),
+                  let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
+                  mtime <= maxAllowed else { continue }
+            if let existing = newest {
+                if mtime > existing { newest = mtime }
+            } else {
+                newest = mtime
+            }
+        }
+        return newest
+    }
+
+    static func recentSummaries(in root: URL, limit: Int = 6, pinnedIDs: [String] = []) -> [SummaryRow] {
         guard (try? root.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink != true else { return [] }
         let dbURL = root.appendingPathComponent("conversation_summaries.db")
         guard isSafeRegularFile(dbURL) else { return [] }
+        let validPinned = pinnedIDs.filter { isValidConversationID($0) }.prefix(8)
+        let pinnedClause: String
+        if validPinned.isEmpty {
+            pinnedClause = ""
+        } else {
+            let placeholders = Array(repeating: "?", count: validPinned.count).joined(separator: ", ")
+            pinnedClause = """
+            UNION
+            SELECT conversation_id, status, step_count, killed, last_user_input_time, last_modified_time
+            FROM conversation_summaries
+            WHERE parent_conversation_id = '' AND nesting_depth = 0
+              AND conversation_id IN (\(placeholders))
+            """
+        }
+        // Fetch the most recently modified top-level conversations, actively running ones
+        // whose `last_modified_time` lags behind live WAL writes, and already-tracked
+        // conversations so a turn transitioning to IDLE before summary timestamps catch up
+        // is never evicted before emitting its completion event.
         let sql = """
         SELECT conversation_id, status, step_count, killed, last_user_input_time, last_modified_time
-        FROM conversation_summaries
-        WHERE parent_conversation_id = '' AND nesting_depth = 0
+        FROM (
+            SELECT conversation_id, status, step_count, killed, last_user_input_time, last_modified_time
+            FROM conversation_summaries
+            WHERE parent_conversation_id = '' AND nesting_depth = 0
+            ORDER BY last_modified_time DESC
+            LIMIT ?
+        )
+        UNION
+        SELECT conversation_id, status, step_count, killed, last_user_input_time, last_modified_time
+        FROM (
+            SELECT conversation_id, status, step_count, killed, last_user_input_time, last_modified_time
+            FROM conversation_summaries
+            WHERE parent_conversation_id = '' AND nesting_depth = 0
+              AND status = 'CASCADE_RUN_STATUS_RUNNING'
+            ORDER BY last_modified_time DESC
+            LIMIT ?
+        )
+        \(pinnedClause)
         ORDER BY last_modified_time DESC
-        LIMIT ?
         """
         guard let opened = openReadOnlyDatabase(at: dbURL, probeSQL: sql) else { return [] }
         let connection = opened.connection
@@ -350,12 +436,19 @@ public enum AntigravityActivity {
             sqlite3_close(connection)
         }
         sqlite3_bind_int(query, 1, Int32(limit))
+        sqlite3_bind_int(query, 2, Int32(limit))
+        let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        for (offset, pinnedID) in validPinned.enumerated() {
+            sqlite3_bind_text(query, Int32(3 + offset), pinnedID, -1, sqliteTransient)
+        }
         var rows: [SummaryRow] = []
+        var seenIDs: Set<String> = []
         while sqlite3_step(query) == SQLITE_ROW {
             guard let idPtr = sqlite3_column_text(query, 0),
                   let modPtr = sqlite3_column_text(query, 5) else { continue }
             let id = String(cString: idPtr)
             guard isValidConversationID(id),
+                  seenIDs.insert(id).inserted,
                   let lastModifiedAt = parseTimestamp(String(cString: modPtr)) else { continue }
             let status = sqlite3_column_text(query, 1).map { String(cString: $0) } ?? ""
             let stepCount = Int(sqlite3_column_int(query, 2))
@@ -420,20 +513,19 @@ public enum AntigravityActivity {
         return .loaded(userStepIdx: userStepIdx, steps: steps)
     }
 
-    /// Reads only `step_index`, `type`, `model` and `tool_calls[].name` from
-    /// the tail of `transcript.jsonl` to classify `GENERIC` tool steps.
-    static func readTranscriptMetadata(root: URL, conversationID: String, after stepIdx: Int) -> (tools: [Int: String], model: String?) {
-        let url = root.appendingPathComponent("brain", isDirectory: true)
-            .appendingPathComponent(conversationID, isDirectory: true)
-            .appendingPathComponent(".system_generated/logs/transcript.jsonl")
+    /// Reads only `step_index`, `created_at`, `type`, `model` and `tool_calls[].name`
+    /// from the tail of `transcript.jsonl` to classify `GENERIC` tool steps and obtain
+    /// the current turn's newest step timestamp.
+    static func readTranscriptMetadata(root: URL, conversationID: String, after stepIdx: Int) -> (tools: [Int: String], model: String?, latestStepAt: Date?) {
+        let url = transcriptURL(root: root, conversationID: conversationID)
         guard isSafeRegularFile(url),
-              let handle = FileHandle(forReadingAtPath: url.path) else { return ([:], nil) }
+              let handle = FileHandle(forReadingAtPath: url.path) else { return ([:], nil, nil) }
         defer { try? handle.close() }
         let size = (try? handle.seekToEnd()) ?? 0
-        guard size > 0 else { return ([:], nil) }
+        guard size > 0 else { return ([:], nil, nil) }
         var start = UInt64(max(0, Int(size) - maxTranscriptTailBytes))
         guard (try? handle.seek(toOffset: start)) != nil,
-              var bytes = try? handle.read(upToCount: Int(size - start)), !bytes.isEmpty else { return ([:], nil) }
+              var bytes = try? handle.read(upToCount: Int(size - start)), !bytes.isEmpty else { return ([:], nil, nil) }
         if start > 0, let firstNewline = bytes.firstIndex(of: 0x0A) {
             start += UInt64(bytes.distance(from: bytes.startIndex, to: firstNewline)) + 1
             bytes = Data(bytes[bytes.index(after: firstNewline)...])
@@ -441,17 +533,26 @@ public enum AntigravityActivity {
         if let lastNewline = bytes.lastIndex(of: 0x0A) {
             bytes = Data(bytes[...lastNewline])
         } else {
-            return ([:], nil)
+            return ([:], nil, nil)
         }
-        guard let text = String(data: bytes, encoding: .utf8) else { return ([:], nil) }
+        guard let text = String(data: bytes, encoding: .utf8) else { return ([:], nil, nil) }
         var tools: [Int: String] = [:]
         var latestModel: String?
+        var latestStepAt: Date?
         for piece in text.split(separator: "\n", omittingEmptySubsequences: true) {
             guard let rowData = String(piece).data(using: .utf8),
                   let object = try? JSONSerialization.jsonObject(with: rowData) as? [String: Any],
                   let idx = object["step_index"] as? Int,
-                  idx >= stepIdx,
-                  object["type"] as? String == "PLANNER_RESPONSE" else { continue }
+                  idx >= stepIdx else { continue }
+            if let createdRaw = object["created_at"] as? String,
+               let createdAt = parseTimestamp(createdRaw) {
+                if let existing = latestStepAt {
+                    if createdAt > existing { latestStepAt = createdAt }
+                } else {
+                    latestStepAt = createdAt
+                }
+            }
+            guard object["type"] as? String == "PLANNER_RESPONSE" else { continue }
             if let model = cleanModelName(object["model"] as? String) {
                 latestModel = model
             }
@@ -463,20 +564,34 @@ public enum AntigravityActivity {
                 }
             }
         }
-        return (tools, latestModel)
+        return (tools, latestModel, latestStepAt)
     }
 
-    static func observation(from summary: SummaryRow, fallbackRoots: [URL] = []) -> Observation? {
-        let contentRoot: URL
+    static func resolveContentRoot(for summary: SummaryRow, fallbackRoots: [URL] = []) -> URL {
         if isSafeRegularFile(conversationDBURL(root: summary.root, conversationID: summary.conversationID)) {
-            contentRoot = summary.root
-        } else if let found = fallbackRoots.first(where: {
+            return summary.root
+        }
+        if let found = fallbackRoots.first(where: {
             isSafeRegularFile(conversationDBURL(root: $0, conversationID: summary.conversationID))
         }) {
-            contentRoot = found
-        } else {
-            contentRoot = summary.root
+            return found
         }
+        return summary.root
+    }
+
+    static func effectiveActivityDate(for summary: SummaryRow, fallbackRoots: [URL] = [], now: Date) -> Date {
+        var best = max(summary.lastModifiedAt, summary.userInputAt ?? .distantPast)
+        if summary.runStatus == "CASCADE_RUN_STATUS_RUNNING" {
+            let contentRoot = resolveContentRoot(for: summary, fallbackRoots: fallbackRoots)
+            if let liveMtime = liveFileActivityDate(root: contentRoot, conversationID: summary.conversationID, now: now) {
+                best = max(best, liveMtime)
+            }
+        }
+        return best
+    }
+
+    static func observation(from summary: SummaryRow, fallbackRoots: [URL] = [], now: Date = Date()) -> Observation? {
+        let contentRoot = resolveContentRoot(for: summary, fallbackRoots: fallbackRoots)
 
         switch readCurrentTurnSteps(root: contentRoot, conversationID: summary.conversationID) {
         case .loaded(let userStepIdx, let steps):
@@ -485,6 +600,16 @@ public enum AntigravityActivity {
                 conversationID: summary.conversationID,
                 after: userStepIdx
             )
+            let maxAllowed = now.addingTimeInterval(5)
+            var liveAt: Date?
+            if let stepAt = meta.latestStepAt, stepAt <= maxAllowed {
+                liveAt = stepAt
+            }
+            let hasActiveStep = steps.last.map { [1, 2, 8, 9, 11].contains($0.status) } ?? false
+            if summary.runStatus == "CASCADE_RUN_STATUS_RUNNING" || hasActiveStep,
+               let fileMtime = liveFileActivityDate(root: contentRoot, conversationID: summary.conversationID, now: now) {
+                liveAt = liveAt.map { max($0, fileMtime) } ?? fileMtime
+            }
             return Observation(
                 conversationID: summary.conversationID,
                 turnKey: "step:\(userStepIdx)",
@@ -492,6 +617,7 @@ public enum AntigravityActivity {
                 killed: summary.killed,
                 lastModifiedAt: summary.lastModifiedAt,
                 userInputAt: summary.userInputAt,
+                liveActivityAt: liveAt,
                 userStepIdx: userStepIdx,
                 steps: steps,
                 toolNamesByStep: meta.tools,
@@ -504,6 +630,7 @@ public enum AntigravityActivity {
             guard summary.runStatus == "CASCADE_RUN_STATUS_RUNNING",
                   summary.stepCount <= 1,
                   let userAt = summary.userInputAt else { return nil }
+            let fileMtime = liveFileActivityDate(root: contentRoot, conversationID: summary.conversationID, now: now)
             return Observation(
                 conversationID: summary.conversationID,
                 turnKey: "step:0",
@@ -511,6 +638,7 @@ public enum AntigravityActivity {
                 killed: summary.killed,
                 lastModifiedAt: summary.lastModifiedAt,
                 userInputAt: userAt,
+                liveActivityAt: fileMtime,
                 userStepIdx: 0,
                 steps: []
             )
@@ -638,6 +766,7 @@ public enum AntigravityActivity {
 /// Deduplicating poller for Antigravity local SQLite state across surfaces.
 public struct AntigravityTracker: Sendable {
     private var seen: [String: String] = [:]
+    private var lastTurnActivity: [String: (turnKey: String, lastActivityAt: Date)] = [:]
 
     public init() {}
 
@@ -646,39 +775,84 @@ public struct AntigravityTracker: Sendable {
     }
 
     public mutating func poll(roots: [URL] = AntigravityActivity.defaultRoots, now: Date = Date()) -> [AgentEvent] {
-        var candidatesByID: [String: AntigravityActivity.SummaryRow] = [:]
+        let pinnedIDs = Array(lastTurnActivity.keys).sorted()
+        var candidatesByID: [String: (row: AntigravityActivity.SummaryRow, effectiveAt: Date)] = [:]
         for root in roots {
-            for row in AntigravityActivity.recentSummaries(in: root) {
+            for row in AntigravityActivity.recentSummaries(in: root, pinnedIDs: pinnedIDs) {
+                let effectiveAt = max(
+                    AntigravityActivity.effectiveActivityDate(for: row, fallbackRoots: roots, now: now),
+                    lastTurnActivity[row.conversationID]?.lastActivityAt ?? .distantPast
+                )
                 if let existing = candidatesByID[row.conversationID] {
-                    if existing.lastModifiedAt > row.lastModifiedAt {
+                    if existing.effectiveAt > effectiveAt {
                         continue
                     }
-                    if existing.lastModifiedAt == row.lastModifiedAt {
-                        let existingHasDB = FileManager.default.fileExists(
-                            atPath: AntigravityActivity.conversationDBURL(root: existing.root, conversationID: existing.conversationID).path
-                        )
-                        let candidateHasDB = FileManager.default.fileExists(
-                            atPath: AntigravityActivity.conversationDBURL(root: row.root, conversationID: row.conversationID).path
-                        )
-                        if existingHasDB || !candidateHasDB {
+                    if existing.effectiveAt == effectiveAt {
+                        let existingRunning = existing.row.runStatus == "CASCADE_RUN_STATUS_RUNNING"
+                        let candidateRunning = row.runStatus == "CASCADE_RUN_STATUS_RUNNING"
+                        if existingRunning && !candidateRunning {
                             continue
+                        }
+                        if existingRunning == candidateRunning {
+                            let existingHasDB = FileManager.default.fileExists(
+                                atPath: AntigravityActivity.conversationDBURL(root: existing.row.root, conversationID: existing.row.conversationID).path
+                            )
+                            let candidateHasDB = FileManager.default.fileExists(
+                                atPath: AntigravityActivity.conversationDBURL(root: row.root, conversationID: row.conversationID).path
+                            )
+                            if existingHasDB || !candidateHasDB {
+                                continue
+                            }
                         }
                     }
                 }
-                candidatesByID[row.conversationID] = row
+                candidatesByID[row.conversationID] = (row, effectiveAt)
             }
         }
         let tracked = Array(
             candidatesByID.values
-                .sorted { $0.lastModifiedAt == $1.lastModifiedAt ? $0.conversationID < $1.conversationID : $0.lastModifiedAt > $1.lastModifiedAt }
+                .sorted { lhs, rhs in
+                    if lhs.effectiveAt != rhs.effectiveAt {
+                        return lhs.effectiveAt > rhs.effectiveAt
+                    }
+                    let lhsRunning = lhs.row.runStatus == "CASCADE_RUN_STATUS_RUNNING"
+                    let rhsRunning = rhs.row.runStatus == "CASCADE_RUN_STATUS_RUNNING"
+                    if lhsRunning != rhsRunning {
+                        return lhsRunning
+                    }
+                    return lhs.row.conversationID < rhs.row.conversationID
+                }
                 .prefix(AntigravityActivity.trackedSessionLimit)
+                .map(\.row)
         )
         var changed: [AgentEvent] = []
         var alive: Set<String> = []
         for summary in tracked {
             let key = summary.conversationID
             alive.insert(key)
-            guard let observation = AntigravityActivity.observation(from: summary, fallbackRoots: roots) else { continue }
+            guard var observation = AntigravityActivity.observation(from: summary, fallbackRoots: roots, now: now) else { continue }
+            let rawPhase = AntigravityActivity.phase(of: observation, now: now)
+            // If the same turn transitions from running (with live WAL mtime) to a terminal state
+            // before `conversation_summaries.last_modified_time` catches up, keep `createdAt`
+            // monotonic so TaskStore never drops the completion event as older than the running row.
+            if let prev = lastTurnActivity[key],
+               prev.turnKey == observation.turnKey,
+               observation.lastActivityAt < prev.lastActivityAt,
+               rawPhase == .finished || rawPhase == .failed || rawPhase == .cancelled {
+                observation = AntigravityActivity.Observation(
+                    conversationID: observation.conversationID,
+                    turnKey: observation.turnKey,
+                    runStatus: observation.runStatus,
+                    killed: observation.killed,
+                    lastModifiedAt: observation.lastModifiedAt,
+                    userInputAt: observation.userInputAt,
+                    liveActivityAt: max(observation.liveActivityAt ?? .distantPast, prev.lastActivityAt),
+                    userStepIdx: observation.userStepIdx,
+                    steps: observation.steps,
+                    toolNamesByStep: observation.toolNamesByStep,
+                    modelName: observation.modelName
+                )
+            }
             let phase = AntigravityActivity.phase(of: observation, now: now)
             let quiet = max(0, now.timeIntervalSince(observation.lastActivityAt))
             let bucket: Int
@@ -696,9 +870,11 @@ public struct AntigravityTracker: Sendable {
                 continue
             }
             seen[key] = signature
+            lastTurnActivity[key] = (observation.turnKey, observation.lastActivityAt)
             changed.append(AntigravityActivity.event(for: observation, now: now))
         }
         seen = seen.filter { alive.contains($0.key) }
+        lastTurnActivity = lastTurnActivity.filter { alive.contains($0.key) }
         return changed
     }
 }

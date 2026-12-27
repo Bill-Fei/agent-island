@@ -162,6 +162,47 @@ func runUsageTelemetryChecks(check: (String, Bool) -> Void) {
               preserved.tokens.total == existingD2.tokens.total &&
               preserved.workDuration.totalSeconds == existingD2.workDuration.totalSeconds)
     }
+
+    // Local activity JSONL: appendLocalActivity writes compact single-line JSONL, and
+    // readLocalActivities decodes both compact lines and legacy pretty-printed multi-line records.
+    let oldAct = LocalActivityEvent(
+        agent: .doubao,
+        taskID: UUID(),
+        status: .running,
+        timestamp: AntigravityActivity.parseTimestamp("2026-12-23T01:00:00Z")!
+    )
+    let legacyPrettyAct = LocalActivityEvent(
+        agent: .grokBot,
+        taskID: UUID(),
+        status: .completed,
+        timestamp: AntigravityActivity.parseTimestamp("2026-12-24T04:00:00Z")!
+    )
+    let compactAct = LocalActivityEvent(
+        agent: .doubao,
+        taskID: UUID(),
+        status: .running,
+        timestamp: AntigravityActivity.parseTimestamp("2026-12-24T05:30:00Z")!
+    )
+    if let legacyPretty = try? DailyUsageLedgerStore.makeEncoder().encode(legacyPrettyAct),
+       let oldPretty = try? DailyUsageLedgerStore.makeEncoder().encode(oldAct) {
+        var seed = oldPretty
+        seed.append(0x0A)
+        seed.append(Data("{corrupted partial line\n".utf8))
+        seed.append(legacyPretty)
+        seed.append(0x0A)
+        try? seed.write(to: ledgerStore.localActivityURL)
+    }
+    ledgerStore.appendLocalActivity(compactAct)
+    let rawAfterAppend = (try? String(contentsOf: ledgerStore.localActivityURL, encoding: .utf8)) ?? ""
+    let lastNonEmptyLine = rawAfterAppend.split(separator: "\n", omittingEmptySubsequences: true).last.map(String.init) ?? ""
+    let readCutoff = AntigravityActivity.parseTimestamp("2026-12-24T00:00:00Z")!
+    let decodedActs = ledgerStore.readLocalActivities(since: readCutoff)
+    check("usage: appendLocalActivity writes single-line JSONL and readLocalActivities recovers legacy multi-line records",
+          lastNonEmptyLine.hasPrefix("{") && lastNonEmptyLine.hasSuffix("}") &&
+          decodedActs.count == 2 &&
+          decodedActs.contains(where: { $0.taskID == legacyPrettyAct.taskID && $0.agent == .grokBot }) &&
+          decodedActs.contains(where: { $0.taskID == compactAct.taskID && $0.agent == .doubao }))
+
     try? FileManager.default.removeItem(at: tmpDir)
 
     // 8. GitHub sync safety, public-repo blocking, 409 retry, unchanged skip, offline queue

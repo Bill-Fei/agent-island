@@ -22,17 +22,17 @@ public enum ConversationTitles {
 
     public static func codexSnapshot(database: URL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent(".codex/state_5.sqlite")) -> [String: String]? {
-        var connection: OpaquePointer?
-        guard sqlite3_open_v2(database.path, &connection, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK else {
-            if let connection { sqlite3_close(connection) }
+        guard FileManager.default.fileExists(atPath: database.path),
+              (try? database.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink != true else { return nil }
+        // name is the desktop display title; title can instead hold a raw prompt.
+        let sql = "SELECT id, name FROM threads ORDER BY updated_at DESC LIMIT 4096"
+        guard case .opened(let connection, let query) = AntigravityActivity.openReadOnlyDatabaseResult(at: database, probeSQL: sql) else {
             return nil
         }
-        defer { sqlite3_close(connection) }
-        sqlite3_busy_timeout(connection, 100)
-        var query: OpaquePointer?
-        // name is the desktop display title; title can instead hold a raw prompt.
-        guard sqlite3_prepare_v2(connection, "SELECT id, name FROM threads ORDER BY updated_at DESC LIMIT 4096", -1, &query, nil) == SQLITE_OK else { return nil }
-        defer { sqlite3_finalize(query) }
+        defer {
+            sqlite3_finalize(query)
+            sqlite3_close(connection)
+        }
         var titles: [String: String] = [:]
         var step = sqlite3_step(query)
         while step == SQLITE_ROW {
@@ -49,18 +49,16 @@ public enum ConversationTitles {
     /// snapshot means unavailable; an empty snapshot is a successful refresh.
     public static func workBuddySnapshot(database: URL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent(".workbuddy/workbuddy.db")) -> [String: String]? {
-        var connection: OpaquePointer?
-        guard sqlite3_open_v2(database.path, &connection, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK else {
-            if let connection { sqlite3_close(connection) }
+        guard FileManager.default.fileExists(atPath: database.path),
+              (try? database.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink != true else { return nil }
+        let sql = "SELECT id, custom_title, title FROM sessions WHERE deleted_at IS NULL ORDER BY updated_at DESC LIMIT 4096"
+        guard case .opened(let connection, let query) = AntigravityActivity.openReadOnlyDatabaseResult(at: database, probeSQL: sql) else {
             return nil
         }
-        defer { sqlite3_close(connection) }
-        sqlite3_busy_timeout(connection, 100)
-        var query: OpaquePointer?
-        guard sqlite3_prepare_v2(connection,
-            "SELECT id, custom_title, title FROM sessions WHERE deleted_at IS NULL ORDER BY updated_at DESC LIMIT 4096",
-            -1, &query, nil) == SQLITE_OK else { return nil }
-        defer { sqlite3_finalize(query) }
+        defer {
+            sqlite3_finalize(query)
+            sqlite3_close(connection)
+        }
         var titles: [String: String] = [:]
         var step = sqlite3_step(query)
         while step == SQLITE_ROW {
@@ -90,37 +88,45 @@ public enum ConversationTitles {
     public static func antigravitySnapshot(databases: [URL] = antigravityDatabases()) -> [String: String]? {
         var titles: [String: String] = [:]
         var openedAny = false
+        var hadTransientFailure = false
+        let sql = "SELECT conversation_id, title FROM conversation_summaries WHERE parent_conversation_id = '' AND nesting_depth = 0 ORDER BY last_modified_time DESC LIMIT 4096"
         for database in databases {
             guard FileManager.default.fileExists(atPath: database.path),
                   (try? database.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink != true else { continue }
-            var connection: OpaquePointer?
-            guard sqlite3_open_v2(database.path, &connection, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK else {
-                if let connection { sqlite3_close(connection) }
+            switch AntigravityActivity.openReadOnlyDatabaseResult(at: database, probeSQL: sql) {
+            case .transientFailure:
+                hadTransientFailure = true
                 continue
+            case .unavailable:
+                continue
+            case .opened(let connection, let query):
+                defer {
+                    sqlite3_finalize(query)
+                    sqlite3_close(connection)
+                }
+                var step = sqlite3_step(query)
+                while step == SQLITE_ROW {
+                    defer { step = sqlite3_step(query) }
+                    guard let rawIDPtr = sqlite3_column_text(query, 0),
+                          let titlePtr = sqlite3_column_text(query, 1) else { continue }
+                    let id = String(cString: rawIDPtr)
+                    guard clean(id) != nil, id.utf8.count <= 256,
+                          !id.contains("\n"), !id.contains("\r"),
+                          let displayTitle = clean(String(cString: titlePtr)) else { continue }
+                    let key = sessionKey(provider: .antigravity, rawID: id)
+                    if titles[key] == nil { titles[key] = displayTitle }
+                }
+                if step == SQLITE_DONE {
+                    openedAny = true
+                } else if step == SQLITE_BUSY || step == SQLITE_LOCKED {
+                    hadTransientFailure = true
+                }
             }
-            defer { sqlite3_close(connection) }
-            sqlite3_busy_timeout(connection, 100)
-            var query: OpaquePointer?
-            guard sqlite3_prepare_v2(
-                connection,
-                "SELECT conversation_id, title FROM conversation_summaries WHERE parent_conversation_id = '' AND nesting_depth = 0 ORDER BY last_modified_time DESC LIMIT 4096",
-                -1, &query, nil
-            ) == SQLITE_OK else { continue }
-            defer { sqlite3_finalize(query) }
-            var step = sqlite3_step(query)
-            while step == SQLITE_ROW {
-                defer { step = sqlite3_step(query) }
-                guard let rawIDPtr = sqlite3_column_text(query, 0),
-                      let titlePtr = sqlite3_column_text(query, 1) else { continue }
-                let id = String(cString: rawIDPtr)
-                guard clean(id) != nil, id.utf8.count <= 256,
-                      !id.contains("\n"), !id.contains("\r"),
-                      let displayTitle = clean(String(cString: titlePtr)) else { continue }
-                let key = sessionKey(provider: .antigravity, rawID: id)
-                if titles[key] == nil { titles[key] = displayTitle }
-            }
-            if step == SQLITE_DONE { openedAny = true }
         }
+        // If any existing Antigravity summary DB failed transiently (e.g. SQLITE_BUSY),
+        // return nil so ConversationTitleStore keeps its last good snapshot instead of
+        // wiping titles with an empty result from a secondary CLI/IDE DB.
+        if hadTransientFailure { return nil }
         return openedAny ? titles : nil
     }
 
