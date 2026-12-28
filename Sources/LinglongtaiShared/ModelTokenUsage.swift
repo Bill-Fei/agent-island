@@ -602,6 +602,40 @@ public struct AgentLiveTelemetry: Equatable, Sendable {
         return min(1.0, Double(convTokens) / Double(todayCounts.total))
     }
 
+    /// Continuous hourly series for the live pulse curve.
+    /// Never invents future hours beyond `now`: pads up to 2 hours before the
+    /// earliest active hour and expands leftward (never rightward past the
+    /// current hour) to maintain breathing room when fewer than `minimumSlots`
+    /// hours are active today.
+    public func continuousHourlySeries(
+        now: Date = Date(),
+        calendar: Calendar = .autoupdatingCurrent,
+        minimumSlots: Int = 6
+    ) -> [HourlyPoint] {
+        let active = hourly.sorted { $0.hour < $1.hour }
+        guard let first = active.first?.hour, let last = active.last?.hour else { return [] }
+        let byHour = Dictionary(uniqueKeysWithValues: active.map { ($0.hour, $0) })
+
+        let currentHour = max(0, min(23, calendar.component(.hour, from: now)))
+        let maxAllowedHi = min(23, max(currentHour, last))
+        let hi = min(maxAllowedHi, last + 2)
+        let targetSpan = max(0, minimumSlots - 1)
+        var lo = max(0, first - 2)
+        if hi - lo < targetSpan {
+            lo = max(0, hi - targetSpan)
+        }
+        return (lo...hi).map { h in
+            byHour[h] ?? HourlyPoint(
+                hour: h,
+                cacheTokens: 0,
+                freshTokens: 0,
+                requests: 0,
+                cacheHitRate: nil,
+                workSeconds: 0
+            )
+        }
+    }
+
     public init(
         attribution: UsageAttribution,
         todayCounts: TokenCounts = .zero,

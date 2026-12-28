@@ -165,4 +165,39 @@ func runProactiveAndTelemetryV04Checks(_ check: (String, Bool) -> Void) {
     let insights = LocalUsageDiagnosticsEngine.generateDeterministicInsights(from: summary)
     check("v0.4 deterministic diagnostics emits 3 grounded insights including low cache",
           insights.count == 3 && insights.contains { $0.id == "cache-low" && $0.focusKey == "claude-opus-5-6" })
+
+    // 4. Continuous hourly pulse series never fabricates future hours beyond current wall-clock hour
+    var cal = Calendar(identifier: .gregorian)
+    cal.timeZone = TimeZone(secondsFromGMT: 8 * 3600)!
+    func localDate(hour: Int, minute: Int = 26) -> Date {
+        cal.date(from: DateComponents(year: 2026, month: 12, day: 28, hour: hour, minute: minute))!
+    }
+    func pt(_ hour: Int, tokens: Int64 = 100_000) -> AgentLiveTelemetry.HourlyPoint {
+        .init(hour: hour, cacheTokens: tokens, freshTokens: 10_000, requests: 5, cacheHitRate: 0.9, workSeconds: 300)
+    }
+
+    let morningTel = AgentLiveTelemetry(attribution: .antigravity, hourly: [pt(8), pt(9), pt(10), pt(11)])
+    let morningSeries = morningTel.continuousHourlySeries(now: localDate(hour: 11, minute: 26), calendar: cal)
+    check("v0.4 pulse axis at 11:26 caps at 11:00 and pads leftward to 06:00 (zero future hours)",
+          morningSeries.map(\.hour) == [6, 7, 8, 9, 10, 11])
+
+    let singleNowTel = AgentLiveTelemetry(attribution: .antigravity, hourly: [pt(11)])
+    let singleNowSeries = singleNowTel.continuousHourlySeries(now: localDate(hour: 11, minute: 26), calendar: cal)
+    check("v0.4 single active hour at 11:26 expands only leftward to 06:00..11:00",
+          singleNowSeries.map(\.hour) == [6, 7, 8, 9, 10, 11])
+
+    let earlyMorningTel = AgentLiveTelemetry(attribution: .antigravity, hourly: [pt(1), pt(2)])
+    let earlyMorningSeries = earlyMorningTel.continuousHourlySeries(now: localDate(hour: 2, minute: 15), calendar: cal)
+    check("v0.4 early morning 02:15 axis stops at 02:00 without inventing 03:00..05:00",
+          earlyMorningSeries.map(\.hour) == [0, 1, 2])
+
+    let midnightTel = AgentLiveTelemetry(attribution: .antigravity, hourly: [pt(0)])
+    let midnightSeries = midnightTel.continuousHourlySeries(now: localDate(hour: 0, minute: 10), calendar: cal)
+    check("v0.4 midnight 00:10 axis renders single 00:00 slot without future hours",
+          midnightSeries.map(\.hour) == [0])
+
+    let earlierIdleTel = AgentLiveTelemetry(attribution: .antigravity, hourly: [pt(8), pt(9)])
+    let earlierIdleSeries = earlierIdleTel.continuousHourlySeries(now: localDate(hour: 11, minute: 26), calendar: cal)
+    check("v0.4 earlier activity at 08..09 pads rightward up to elapsed 11:00 only",
+          earlierIdleSeries.map(\.hour) == [6, 7, 8, 9, 10, 11])
 }

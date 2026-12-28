@@ -32,31 +32,10 @@ struct IslandTelemetryPane: View {
         return LF("本对话占 %lld%%", pct)
     }
 
-    /// Continuous hourly series padded gently around active hours (at least 6
-    /// slots) so the luminous pulse rises organically out of the baseline even
-    /// when only 1–4 hours are active today.
+    /// Continuous hourly series padded only into already-elapsed hours today so
+    /// the pulse curve never displays future hours beyond the current clock hour.
     private var continuousHourlyPoints: [AgentLiveTelemetry.HourlyPoint] {
-        let active = telemetry.hourly.sorted { $0.hour < $1.hour }
-        guard let first = active.first?.hour, let last = active.last?.hour else { return [] }
-        let byHour = Dictionary(uniqueKeysWithValues: active.map { ($0.hour, $0) })
-
-        var lo = max(0, first - 2)
-        var hi = min(23, last + 2)
-        while hi - lo < 5 {
-            if lo > 0 { lo -= 1 }
-            if hi - lo < 5 && hi < 23 { hi += 1 }
-            if lo == 0 && hi == 23 { break }
-        }
-        return (lo...hi).map { h in
-            byHour[h] ?? AgentLiveTelemetry.HourlyPoint(
-                hour: h,
-                cacheTokens: 0,
-                freshTokens: 0,
-                requests: 0,
-                cacheHitRate: nil,
-                workSeconds: 0
-            )
-        }
+        telemetry.continuousHourlySeries()
     }
 
     private var focusedPoint: AgentLiveTelemetry.HourlyPoint? {
