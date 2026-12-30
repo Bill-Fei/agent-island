@@ -77,7 +77,7 @@ public enum ApprovalRelay {
         // Unsupported/sensitive requests fall through to the provider UI.
         guard context.range(of: sensitivePattern, options: .regularExpression) == nil else { return nil }
         var host: String?
-        if hostShowsOwnPrompt() {
+        if provider == .claude && hostShowsOwnPrompt() {
             // An SDK host without a verifiable session cannot be pressed safely.
             guard let session = hostSessionID() else { return nil }
             host = session

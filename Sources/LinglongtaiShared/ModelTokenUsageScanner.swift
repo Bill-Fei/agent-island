@@ -24,15 +24,20 @@ public struct ModelTokenUsageScanner: Sendable {
         public var claudeProjectsDirectory: URL
         public var codexSessionsDirectory: URL
         public var antigravityRoots: [URL]
+        public var antigravitySessionContainers: [URL]
         public var grokBotDirectory: URL
 
         public static var `default`: SourceRoots {
             let home = FileManager.default.homeDirectoryForCurrentUser
+            let gemini = home.appendingPathComponent(".gemini", isDirectory: true)
             return SourceRoots(
                 magpieDirectory: home.appendingPathComponent(".config/magpie", isDirectory: true),
                 claudeProjectsDirectory: home.appendingPathComponent(".claude/projects", isDirectory: true),
                 codexSessionsDirectory: home.appendingPathComponent(".codex/sessions", isDirectory: true),
-                antigravityRoots: AntigravityActivity.defaultRoots,
+                antigravityRoots: ["antigravity", "antigravity-ide", "antigravity-cli"].map {
+                    gemini.appendingPathComponent($0, isDirectory: true)
+                },
+                antigravitySessionContainers: AntigravityActivity.defaultSessionContainers(home: home),
                 grokBotDirectory: GrokBotActivity.defaultRoot
             )
         }
@@ -42,12 +47,14 @@ public struct ModelTokenUsageScanner: Sendable {
             claudeProjectsDirectory: URL,
             codexSessionsDirectory: URL,
             antigravityRoots: [URL],
+            antigravitySessionContainers: [URL] = [],
             grokBotDirectory: URL
         ) {
             self.magpieDirectory = magpieDirectory
             self.claudeProjectsDirectory = claudeProjectsDirectory
             self.codexSessionsDirectory = codexSessionsDirectory
             self.antigravityRoots = antigravityRoots
+            self.antigravitySessionContainers = antigravitySessionContainers
             self.grokBotDirectory = grokBotDirectory
         }
     }
@@ -295,8 +302,16 @@ public struct ModelTokenUsageScanner: Sendable {
             }
         }
 
-        // 4. Antigravity (`~/.gemini/antigravity*/brain/*/.system_generated/logs/transcript.jsonl`)
-        for root in roots.antigravityRoots {
+        // 4. Antigravity (`~/.gemini/antigravity*` + dynamically discovered Orca `agy-sessions/*`)
+        var effectiveAntigravityRoots = roots.antigravityRoots
+        var seenAntigravityPaths = Set(effectiveAntigravityRoots.map { $0.standardizedFileURL.path })
+        for hosted in AntigravityActivity.discoverSessionRoots(in: roots.antigravitySessionContainers, limit: 128) {
+            let normalized = hosted.standardizedFileURL.path
+            if seenAntigravityPaths.insert(normalized).inserted {
+                effectiveAntigravityRoots.append(hosted)
+            }
+        }
+        for root in effectiveAntigravityRoots {
             let brain = root.appendingPathComponent("brain", isDirectory: true)
             guard let conversations = try? FileManager.default.contentsOfDirectory(
                 at: brain,

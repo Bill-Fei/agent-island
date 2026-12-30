@@ -445,4 +445,105 @@ func runAntigravityRevisionChecks(check: (String, Bool) -> Void) {
     let closedWalTitles = ConversationTitles.antigravitySnapshot(databases: [closedWalSumURL, emptyCLISumURL])
     check("agy: closed WAL conversation_summaries.db resolves real titles even alongside empty CLI DB",
           closedWalTitles?[ConversationTitles.sessionKey(provider: .antigravity, rawID: lagConvID)] == "闭环 WAL 标题恢复")
+
+    // Regression 4: Orca-hosted `agy acp --app-data-dir .../orca/agy-sessions/<hash>` discovery,
+    // empty-status mirror stub filtering, symlink rejection, live status, and title resolution.
+    let orcaHome = multiParent.appendingPathComponent("orca-home", isDirectory: true)
+    let orcaContainer = orcaHome.appendingPathComponent("Library/Application Support/orca/agy-sessions", isDirectory: true)
+    let orcaSessionRoot = orcaContainer.appendingPathComponent("cd6282c80a9f3f12521f8ba1d51ad07a", isDirectory: true)
+    let orcaConvDir = orcaSessionRoot.appendingPathComponent("conversations", isDirectory: true)
+    let orcaConvID = "b18fb8ff-a722-4631-9a41-ea8ba8661198"
+    let orcaLogDir = orcaSessionRoot.appendingPathComponent("brain/\(orcaConvID)/.system_generated/logs", isDirectory: true)
+    let symlinkTarget = multiParent.appendingPathComponent("symlink-escape", isDirectory: true)
+    try? FileManager.default.createDirectory(at: orcaConvDir, withIntermediateDirectories: true)
+    try? FileManager.default.createDirectory(at: orcaLogDir, withIntermediateDirectories: true)
+    try? FileManager.default.createDirectory(at: symlinkTarget, withIntermediateDirectories: true)
+    try? FileManager.default.createSymbolicLink(
+        at: orcaContainer.appendingPathComponent("evil-symlink"),
+        withDestinationURL: symlinkTarget
+    )
+
+    let orcaSumURL = orcaSessionRoot.appendingPathComponent("conversation_summaries.db")
+    var orcaSumDB: OpaquePointer?
+    if sqlite3_open(orcaSumURL.path, &orcaSumDB) == SQLITE_OK, let orcaSumDB {
+        var mirrorInserts = ""
+        for idx in 1...10 {
+            let mirrorTS = isoFormatter.string(from: now.addingTimeInterval(TimeInterval(-idx)))
+            mirrorInserts += "INSERT INTO conversation_summaries VALUES ('00000000-0000-0000-0000-0000000000\(String(format: "%02d", idx))', '镜像占位\(idx)', '', 99, '\(mirrorTS)', '', '', '', 0, 0, '0001-01-01 00:00:00+00:00');\n"
+        }
+        let orcaTS = isoFormatter.string(from: now.addingTimeInterval(-15))
+        let sql = """
+        CREATE TABLE conversation_summaries (
+            conversation_id text PRIMARY KEY, title text NOT NULL DEFAULT '', preview text NOT NULL DEFAULT '',
+            step_count integer NOT NULL DEFAULT 0, last_modified_time datetime NOT NULL, workspace_uris text NOT NULL,
+            status text NOT NULL DEFAULT '', parent_conversation_id text NOT NULL DEFAULT '',
+            nesting_depth integer NOT NULL DEFAULT 0, killed numeric NOT NULL DEFAULT 0, last_user_input_time datetime NOT NULL
+        );
+        \(mirrorInserts)
+        INSERT INTO conversation_summaries VALUES ('\(orcaConvID)', 'Orca 群聊 Antigravity', '', 26, '\(orcaTS)', '', 'CASCADE_RUN_STATUS_RUNNING', '', 0, 0, '\(orcaTS)');
+        """
+        _ = sqlite3_exec(orcaSumDB, sql, nil, nil, nil)
+        sqlite3_close(orcaSumDB)
+    }
+
+    let orcaStepURL = orcaConvDir.appendingPathComponent("\(orcaConvID).db")
+    var orcaStepDB: OpaquePointer?
+    if sqlite3_open(orcaStepURL.path, &orcaStepDB) == SQLITE_OK, let orcaStepDB {
+        let sql = """
+        CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0, status integer NOT NULL DEFAULT 0);
+        INSERT INTO steps VALUES (24, 14, 3);
+        INSERT INTO steps VALUES (25, 15, 3);
+        INSERT INTO steps VALUES (26, 132, 2);
+        """
+        _ = sqlite3_exec(orcaStepDB, sql, nil, nil, nil)
+        sqlite3_close(orcaStepDB)
+    }
+    let orcaTranscript = """
+    {"step_index":24,"type":"USER_INPUT","status":"DONE","created_at":"\(isoFormatter.string(from: now.addingTimeInterval(-15)))"}
+    {"step_index":25,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"\(isoFormatter.string(from: now.addingTimeInterval(-3)))","model":"gemini-4-neon-high","tool_calls":[{"name":"read_file"}]}
+    """ + "\n"
+    try? Data(orcaTranscript.utf8).write(to: orcaLogDir.appendingPathComponent("transcript.jsonl"))
+    try? FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-2)], ofItemAtPath: orcaStepURL.path)
+
+    let discoveredRoots = AntigravityActivity.defaultRoots(home: orcaHome)
+    check("agy: discovers Orca agy-sessions roots while rejecting symlinks",
+          discoveredRoots.contains(where: { $0.standardizedFileURL.path == orcaSessionRoot.standardizedFileURL.path }) &&
+          !discoveredRoots.contains(where: { $0.lastPathComponent == "evil-symlink" }))
+
+    var orcaTracker = AntigravityTracker()
+    let orcaRunning = orcaTracker.poll(roots: discoveredRoots, now: now)
+    let orcaSessionKey = ConversationTitles.sessionKey(provider: .antigravity, rawID: orcaConvID)
+    check("agy: Orca hosted session reports running and ignores empty-status mirror stubs",
+          orcaRunning.count == 1 &&
+          orcaRunning.first?.sessionID == orcaSessionKey &&
+          orcaRunning.first?.status == .running &&
+          orcaRunning.first?.sourceEvent == "AntigravityTurn" &&
+          orcaRunning.first?.detail == "正在读取文件" &&
+          orcaRunning.first?.model == "gemini-4-neon-high")
+
+    if case .unknown = AntigravityActivity.phase(of: makeObs(runStatus: "", age: 2, steps: [.init(idx: 1, stepType: 15, status: 3)]), now: now) {
+        check("agy: empty runStatus never fabricates running phase", true)
+    } else {
+        check("agy: empty runStatus never fabricates running phase", false)
+    }
+
+    let orcaTitles = ConversationTitles.antigravitySnapshot(databases: ConversationTitles.antigravityDatabases(home: orcaHome))
+    check("agy: Orca hosted conversation title resolves cleanly",
+          orcaTitles?[orcaSessionKey] == "Orca 群聊 Antigravity")
+
+    // Transition Orca conversation to completed
+    if sqlite3_open(orcaSumURL.path, &orcaSumDB) == SQLITE_OK, let orcaSumDB {
+        _ = sqlite3_exec(orcaSumDB, "UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE' WHERE conversation_id = '\(orcaConvID)';", nil, nil, nil)
+        sqlite3_close(orcaSumDB)
+    }
+    if sqlite3_open(orcaStepURL.path, &orcaStepDB) == SQLITE_OK, let orcaStepDB {
+        _ = sqlite3_exec(orcaStepDB, "UPDATE steps SET status = 3 WHERE idx = 26;", nil, nil, nil)
+        sqlite3_close(orcaStepDB)
+    }
+    let orcaDone = orcaTracker.poll(roots: discoveredRoots, now: now.addingTimeInterval(5))
+    check("agy: Orca hosted session completes cleanly to AntigravityStop",
+          orcaDone.count == 1 &&
+          orcaDone.first?.sessionID == orcaSessionKey &&
+          orcaDone.first?.status == .completed &&
+          orcaDone.first?.sourceEvent == "AntigravityStop")
 }

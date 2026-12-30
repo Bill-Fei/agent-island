@@ -26,17 +26,82 @@ import SQLite3
 public enum AntigravityActivity {
 
     public static var defaultRoots: [URL] {
-        let gemini = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".gemini", isDirectory: true)
-        return ["antigravity", "antigravity-ide", "antigravity-cli"].map {
+        defaultRoots(home: FileManager.default.homeDirectoryForCurrentUser)
+    }
+
+    /// External host directories whose immediate subdirectories act as isolated
+    /// Antigravity `--app-data-dir` roots (such as Orca's `agy-sessions/<hash>`).
+    public static func defaultSessionContainers(
+        home: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> [URL] {
+        [
+            home.appendingPathComponent("Library/Application Support/orca/agy-sessions", isDirectory: true)
+        ]
+    }
+
+    /// Dynamically discovers recently active isolated Antigravity app-data roots
+    /// under external host containers (metadata-only `stat`, symlinks rejected).
+    public static func discoverSessionRoots(
+        in containers: [URL] = defaultSessionContainers(),
+        limit: Int? = 16
+    ) -> [URL] {
+        let fm = FileManager.default
+        var discovered: [(url: URL, activityAt: Date)] = []
+        for container in containers {
+            guard fm.fileExists(atPath: container.path),
+                  let cFlags = try? container.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+                  cFlags.isDirectory == true, cFlags.isSymbolicLink != true,
+                  let children = try? fm.contentsOfDirectory(
+                      at: container,
+                      includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey, .contentModificationDateKey],
+                      options: [.skipsHiddenFiles]
+                  ) else { continue }
+            for child in children {
+                guard let flags = try? child.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .contentModificationDateKey]),
+                      flags.isDirectory == true, flags.isSymbolicLink != true else { continue }
+                let summaryDB = child.appendingPathComponent("conversation_summaries.db")
+                let brainDir = child.appendingPathComponent("brain", isDirectory: true)
+                let hasSummary = fm.fileExists(atPath: summaryDB.path)
+                let hasBrain = fm.fileExists(atPath: brainDir.path)
+                guard hasSummary || hasBrain else { continue }
+                var newest = flags.contentModificationDate ?? .distantPast
+                for probe in [
+                    summaryDB,
+                    URL(fileURLWithPath: summaryDB.path + "-wal"),
+                    child.appendingPathComponent("conversations", isDirectory: true),
+                    brainDir
+                ] {
+                    if let mtime = (try? probe.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
+                       mtime > newest {
+                        newest = mtime
+                    }
+                }
+                discovered.append((child, newest))
+            }
+        }
+        discovered.sort { lhs, rhs in
+            if lhs.activityAt != rhs.activityAt { return lhs.activityAt > rhs.activityAt }
+            return lhs.url.path < rhs.url.path
+        }
+        if let limit {
+            return Array(discovered.prefix(limit).map(\.url))
+        }
+        return discovered.map(\.url)
+    }
+
+    public static func defaultRoots(home: URL) -> [URL] {
+        let gemini = home.appendingPathComponent(".gemini", isDirectory: true)
+        let standard = ["antigravity", "antigravity-ide", "antigravity-cli"].map {
             gemini.appendingPathComponent($0, isDirectory: true)
         }
+        let hosted = discoverSessionRoots(in: defaultSessionContainers(home: home), limit: 16)
+        return standard + hosted
     }
 
     public static let adoptAfter: TimeInterval = 600
     public static let staleAfter: TimeInterval = 240
     public static let abandonAfter: TimeInterval = 1_200
-    public static let trackedSessionLimit = 3
+    public static let trackedSessionLimit = 5
     static let maxTranscriptTailBytes = 512 * 1024
 
     public struct StepRecord: Sendable, Equatable {
@@ -399,10 +464,12 @@ public enum AntigravityActivity {
             SELECT conversation_id, status, step_count, killed, last_user_input_time, last_modified_time
             FROM conversation_summaries
             WHERE parent_conversation_id = '' AND nesting_depth = 0
+              AND status != ''
               AND conversation_id IN (\(placeholders))
             """
         }
-        // Fetch the most recently modified top-level conversations, actively running ones
+        // Fetch the most recently modified top-level conversations (excluding empty-status
+        // cross-root summary stubs such as Orca's mirrored rows), actively running ones
         // whose `last_modified_time` lags behind live WAL writes, and already-tracked
         // conversations so a turn transitioning to IDLE before summary timestamps catch up
         // is never evicted before emitting its completion event.
@@ -412,6 +479,7 @@ public enum AntigravityActivity {
             SELECT conversation_id, status, step_count, killed, last_user_input_time, last_modified_time
             FROM conversation_summaries
             WHERE parent_conversation_id = '' AND nesting_depth = 0
+              AND status != ''
             ORDER BY last_modified_time DESC
             LIMIT ?
         )
@@ -712,6 +780,9 @@ public enum AntigravityActivity {
             if last.stepType == 17 || last.status == 7 { return .failed }
             if last.status == 3 { return .finished }
             return quiet >= staleAfter ? .unknown(quiet: quiet) : .running(detail: "正在处理本轮请求")
+        }
+        guard observation.runStatus == "CASCADE_RUN_STATUS_RUNNING" else {
+            return .unknown(quiet: quiet)
         }
         if quiet >= staleAfter {
             return .unknown(quiet: quiet)

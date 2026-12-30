@@ -77,9 +77,14 @@ public enum ConversationTitles {
 
     public static func antigravityDatabases(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> [URL] {
         let gemini = home.appendingPathComponent(".gemini", isDirectory: true)
-        return ["antigravity", "antigravity-ide", "antigravity-cli"].map {
+        let standard = ["antigravity", "antigravity-ide", "antigravity-cli"].map {
             gemini.appendingPathComponent($0, isDirectory: true).appendingPathComponent("conversation_summaries.db")
         }
+        let hosted = AntigravityActivity.discoverSessionRoots(
+            in: AntigravityActivity.defaultSessionContainers(home: home),
+            limit: 32
+        ).map { $0.appendingPathComponent("conversation_summaries.db") }
+        return standard + hosted
     }
 
     /// Antigravity stores conversation display titles in `conversation_summaries.db`.

@@ -376,6 +376,36 @@ func runUsageTelemetryChecks(check: (String, Bool) -> Void) {
               second.unchangedSinceLastScan &&
               !thirdFull.unchangedSinceLastScan &&
               fourthBackTo7.unchangedSinceLastScan)
+
+        // 12. Dynamic discovery of Orca-hosted Antigravity session roots created after scanner init
+        let orcaSessionsDir = scanRoot.appendingPathComponent("orca-agy-sessions", isDirectory: true)
+        try FileManager.default.createDirectory(at: orcaSessionsDir, withIntermediateDirectories: true)
+        let orcaRoots = ModelTokenUsageScanner.SourceRoots(
+            magpieDirectory: emptyDir,
+            claudeProjectsDirectory: emptyDir,
+            codexSessionsDirectory: emptyDir,
+            antigravityRoots: [],
+            antigravitySessionContainers: [orcaSessionsDir],
+            grokBotDirectory: emptyDir
+        )
+        var orcaScanner = ModelTokenUsageScanner(roots: orcaRoots, lookbackDays: 35, stateURL: scanRoot.appendingPathComponent("orca-state.json"))
+        let beforeOrca = orcaScanner.scan(now: now, windowDays: 7, skipBuildIfUnchanged: true, persistImmediately: true)
+        let newSessionLogs = orcaSessionsDir
+            .appendingPathComponent("new-orca-hash/brain/b18fb8ff-a722-4631-9a41-ea8ba8661198/.system_generated/logs", isDirectory: true)
+        try FileManager.default.createDirectory(at: newSessionLogs, withIntermediateDirectories: true)
+        let orcaTranscript = """
+        {"step_index":0,"type":"USER_INPUT","created_at":"\(iso.string(from: now.addingTimeInterval(-30)))"}
+        {"step_index":1,"type":"PLANNER_RESPONSE","created_at":"\(iso.string(from: now.addingTimeInterval(-10)))","model":"gemini-4-neon-high","input_tokens":3000,"cache_read_tokens":45000,"output_tokens":900}
+        """ + "\n"
+        try Data(orcaTranscript.utf8).write(to: newSessionLogs.appendingPathComponent("transcript.jsonl"))
+        let afterOrca = orcaScanner.scan(now: now, windowDays: 7, skipBuildIfUnchanged: true, persistImmediately: true)
+        check("scanner: dynamically discovers newly created Orca agy-sessions transcripts for Antigravity tokens",
+              beforeOrca.records.isEmpty &&
+              !afterOrca.unchangedSinceLastScan &&
+              afterOrca.records.count == 1 &&
+              afterOrca.records.first?.attribution == .antigravity &&
+              afterOrca.records.first?.tokens.total == 48_900 &&
+              afterOrca.localTurnDates.count == 1)
     } catch {
         check("perf: incremental ledger & fast-path scanner check threw unexpectedly", false)
     }
