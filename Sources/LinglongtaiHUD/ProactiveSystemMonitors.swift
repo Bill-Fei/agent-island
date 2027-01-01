@@ -196,6 +196,9 @@ enum ActiveWorkspaceMonitor {
         if name.contains("antigravity") || execPath.contains("/antigravity") {
             return .antigravity
         }
+        if name == "gemini" || execPath.contains("/@google/gemini-cli") {
+            return .gemini
+        }
         // Node / Bun hosted CLI agents (e.g. `node .../claude-code/cli.js` or `node .../codex`).
         // Reads ONLY argv[1] script path in memory via read-only sysctl; never stores or reads prompts.
         if name == "node" || name == "bun", let scriptPath = readFirstScriptArgPath(pid: pid)?.lowercased() {
@@ -205,6 +208,9 @@ enum ActiveWorkspaceMonitor {
             }
             if scriptName == "codex" || scriptPath.contains("/@openai/codex") || scriptPath.contains("/codex/") {
                 return .codex
+            }
+            if scriptName == "gemini" || scriptPath.contains("/@google/gemini-cli") || scriptPath.contains("/gemini-cli/") {
+                return .gemini
             }
         }
         return nil

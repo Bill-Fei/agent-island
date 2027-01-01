@@ -26,6 +26,7 @@ public struct ModelTokenUsageScanner: Sendable {
         public var antigravityRoots: [URL]
         public var antigravitySessionContainers: [URL]
         public var grokBotDirectory: URL
+        public var geminiCLITmpDirectory: URL
 
         public static var `default`: SourceRoots {
             let home = FileManager.default.homeDirectoryForCurrentUser
@@ -38,7 +39,8 @@ public struct ModelTokenUsageScanner: Sendable {
                     gemini.appendingPathComponent($0, isDirectory: true)
                 },
                 antigravitySessionContainers: AntigravityActivity.defaultSessionContainers(home: home),
-                grokBotDirectory: GrokBotActivity.defaultRoot
+                grokBotDirectory: GrokBotActivity.defaultRoot,
+                geminiCLITmpDirectory: gemini.appendingPathComponent("tmp", isDirectory: true)
             )
         }
 
@@ -48,7 +50,8 @@ public struct ModelTokenUsageScanner: Sendable {
             codexSessionsDirectory: URL,
             antigravityRoots: [URL],
             antigravitySessionContainers: [URL] = [],
-            grokBotDirectory: URL
+            grokBotDirectory: URL,
+            geminiCLITmpDirectory: URL? = nil
         ) {
             self.magpieDirectory = magpieDirectory
             self.claudeProjectsDirectory = claudeProjectsDirectory
@@ -56,6 +59,8 @@ public struct ModelTokenUsageScanner: Sendable {
             self.antigravityRoots = antigravityRoots
             self.antigravitySessionContainers = antigravitySessionContainers
             self.grokBotDirectory = grokBotDirectory
+            self.geminiCLITmpDirectory = geminiCLITmpDirectory
+                ?? grokBotDirectory.appendingPathComponent(".nonexistent-gemini-cli-tmp", isDirectory: true)
         }
     }
 
@@ -338,6 +343,12 @@ public struct ModelTokenUsageScanner: Sendable {
                 let parsed = Self.parseGrokBotActivitySpans(url: $0)
                 return ([], parsed.spans, parsed.turns, [])
             }
+        }
+
+        // 6. Gemini CLI (`~/.gemini/tmp/*/chats/session-*.json`, numeric token metadata only)
+        for file in Self.discoverFiles(in: roots.geminiCLITmpDirectory, prefix: "session-", suffix: ".json", modifiedAfter: cutoff, limit: 512)
+            where file.deletingLastPathComponent().lastPathComponent == "chats" {
+            ingest(url: file) { (Self.parseGeminiCLISession(url: $0), [], [], []) }
         }
 
         // Only prune cache on full-window scans so Phase 1 doesn't evict cached Phase 2 files.
@@ -874,6 +885,73 @@ public struct ModelTokenUsageScanner: Sendable {
 
         let spans = coalesceActivitySpans(agent: .antigravity, timestamps: stepTimestamps)
         return (records, spans, turns)
+    }
+
+    // MARK: - Gemini CLI Session Parser (numeric token metadata only)
+
+    public static func parseGeminiCLISession(url: URL) -> [TokenUsageRecord] {
+        guard let data = readSafeRegularFile(url, maxBytes: 32 * 1024 * 1024) else { return [] }
+        let fileDigest = IdentityDigest.digest(namespace: "gcli-file-v1", components: [url.lastPathComponent])
+        return parseGeminiCLIData(data, fileDigest: fileDigest)
+    }
+
+    public static func parseGeminiCLIData(_ data: Data, fileDigest: String = "fixture") -> [TokenUsageRecord] {
+        autoreleasepool {
+            guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let messages = root["messages"] as? [[String: Any]] else { return [] }
+            let rawSession = (root["sessionId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let sessionKey = (rawSession?.isEmpty == false)
+                ? ConversationTitles.sessionKey(provider: .gemini, rawID: rawSession!)
+                : nil
+            let sessionDigest = (rawSession?.isEmpty == false)
+                ? IdentityDigest.digest(namespace: "gcli-session-v1", components: [rawSession!])
+                : fileDigest
+
+            var results: [TokenUsageRecord] = []
+            for (index, msg) in messages.enumerated() {
+                guard msg["type"] as? String == "gemini",
+                      let rawTime = msg["timestamp"] as? String,
+                      let timestamp = AntigravityActivity.parseTimestamp(rawTime),
+                      let tokens = msg["tokens"] as? [String: Any] else { continue }
+
+                // Gemini API usageMetadata: promptTokenCount (`input`) includes
+                // cachedContentTokenCount (`cached`), while candidatesTokenCount
+                // (`output`) excludes thoughtsTokenCount (`thoughts`).
+                let rawInput = int64Value(tokens["input"])
+                let cached = int64Value(tokens["cached"])
+                let toolTokens = int64Value(tokens["tool"])
+                let rawOutput = int64Value(tokens["output"])
+                let thoughts = int64Value(tokens["thoughts"])
+                let uncachedInput = max(0, rawInput - cached) + toolTokens
+                let counts = TokenCounts(
+                    input: uncachedInput,
+                    output: rawOutput + thoughts,
+                    cacheRead: cached,
+                    cacheWrite: 0
+                )
+                guard !counts.isEmpty else { continue }
+
+                let modelID = (msg["model"] as? String).flatMap(ModelDisplayCatalog.sanitizeModelID) ?? "gemini"
+                let msgID = (msg["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let dedupeKey: String
+                if let msgID, !msgID.isEmpty, msgID.utf8.count <= 128 {
+                    dedupeKey = "gcli:\(sessionDigest):\(msgID)"
+                } else {
+                    dedupeKey = "gcli:\(sessionDigest):\(index)"
+                }
+                results.append(TokenUsageRecord(
+                    dedupeKey: dedupeKey,
+                    source: .geminiCLI,
+                    attribution: .gemini,
+                    modelID: modelID,
+                    timestamp: timestamp,
+                    tokens: counts,
+                    reasoningOutput: thoughts,
+                    conversationID: sessionKey
+                ))
+            }
+            return results
+        }
     }
 
     // MARK: - Grok Bot Local Span Parser

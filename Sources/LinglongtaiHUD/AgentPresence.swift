@@ -29,7 +29,8 @@ final class AgentPresence: ObservableObject {
         // metadata here; the app's private stores and chat contents stay out
         // of the island's observer boundary.
         .grokBot: "com.anysphere.sand",
-        .antigravity: "com.google.antigravity"
+        .antigravity: "com.google.antigravity",
+        .gemini: "com.google.GeminiMacOS"
     ]
     private static let candidateBundleIDs: [AgentKind: [String]] = [
         .antigravity: ["com.google.antigravity", "com.google.antigravity-ide"]

@@ -24,6 +24,7 @@
 "1 · 选择接入，知情安装" = "1 · Choose what to connect";
 "无需 API Key 或 Python。仅合并所选本地 Hook 配置，保留其他设置，并生成备份。" = "No API key or Python needed. It only merges the local hook config for the agents you pick, keeps every other setting, and makes a backup first.";
 "Claude Code（不是 Claude Chat）" = "Claude Code (not the Claude chat app)";
+"Gemini CLI（桌面版自动只读）" = "Gemini CLI (Desktop app is auto read-only)";
 "正在检查接入" = "Checking…";
 "查看并安装所选接入" = "Review & Connect";
 "重新检查" = "Check Again";
@@ -82,6 +83,11 @@
 "Antigravity 会话" = "Antigravity session";
 "只读本地状态，需在 Antigravity 里处理" = "Read-only local status; handle in Antigravity";
 "在 Antigravity 里处理" = "Handle in Antigravity";
+"Gemini" = "Gemini";
+"Gemini 会话" = "Gemini session";
+"在 Gemini 里处理" = "Handle in Gemini";
+"读本地状态 / Hook" = "Local status / Hook";
+"桌面版自动只读状态；CLI 支持 Hook 与 Token" = "Desktop app read-only; CLI supports hooks & tokens";
 "Antigravity 等你批准 · 请回应用处理" = "Antigravity is waiting for your approval · handle in the app";
 "Antigravity 等你回答 · 请回应用处理" = "Antigravity is waiting for your reply · handle in the app";
 "已收到你的请求，正在处理" = "Received your request; working on it";
@@ -544,6 +550,8 @@
 "今日活跃轮次" = "Turns Today";
 "今日观察工时" = "Observed Time";
 "%@ 暂不提供本地 Token 日志，仅展示真实观察到的轮次与活跃时长。" = "%@ does not expose local token logs; showing real observed turns and active duration only.";
+"桌面版暂不提供本地 Token；使用 Gemini CLI 时会在响应结束后自动统计。" = "Gemini Desktop does not expose local tokens; Gemini CLI tokens are counted once a reply finishes.";
+"今日暂未产生 Token 记录，先展示已观察到的轮次与活跃时长。" = "No token usage recorded yet today; showing observed turns and active duration.";
 "%@ 额度" = "%@ Quota";
 "任务报错，建议打开原应用排查" = "Task failed; open the app to inspect";
 "有待批准操作，点击查看详情" = "Approval pending; click to review";
@@ -555,7 +563,8 @@
 "检测到两个及以上 Agent 同时改动同一个 Git 仓库时提醒，防止互相覆盖。" = "Warns when two or more Agents concurrently work inside the same Git repository.";
 "开会与录屏自动静音" = "Auto-Mute in Meetings";
 "当前检测到麦克风活跃，已自动保持小态静音，悬停仍可随时查看。" = "Microphone active; medium pop-ups are muted while hover remains available.";
-"检测到麦克风在会议或录屏中使用时，抑制 10 秒中态自动弹出。" = "Suppresses automatic 10-second medium pop-ups while your microphone is active.";
+"新任务或结束时轻提示 3 秒，待确认时展开 10 秒。" = "Briefly expands for 3 s when a task starts or finishes, and 10 s when it needs your attention.";
+"检测到麦克风在会议或录屏中使用时，抑制中态自动弹出。" = "Suppresses automatic medium pop-ups while your microphone is active.";
 "反复失败 %lld 次" = "Failed %lld×";
 "%@ 疑似空转卡死" = "%@ may be spinning";
 "近 %lld 分钟 %lld 步中连续失败 %lld 次，建议看一眼止损" = "%3$lld failures across %2$lld steps in %1$lld min; worth checking";

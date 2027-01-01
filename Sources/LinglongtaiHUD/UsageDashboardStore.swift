@@ -221,11 +221,11 @@ final class UsageDashboardStore: ObservableObject {
               let id = event.id, let status = event.status,
               let rawAgent = event.agent, let date = event.createdAt else { return }
         if let source = event.sourceEvent,
-           ["DoubaoSilent", "DoubaoAbandoned", "GrokBotSilent", "AntigravitySilent"].contains(source) {
+           ["DoubaoSilent", "DoubaoAbandoned", "GrokBotSilent", "AntigravitySilent", "GeminiDesktopSilent", "GeminiDesktopAbandoned"].contains(source) {
             return
         }
         let kind = AgentKind.resolve(rawAgent)
-        guard kind.isPolledLocally else { return }
+        guard kind.isPolledLocally || (event.sourceEvent?.hasPrefix("GeminiDesktop") == true) else { return }
         let entry = LocalActivityEvent(agent: kind, taskID: id, status: status, timestamp: date)
         let store = ledgerStore
         Task.detached(priority: .utility) {

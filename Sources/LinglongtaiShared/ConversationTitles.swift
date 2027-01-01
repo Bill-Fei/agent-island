@@ -136,7 +136,7 @@ public enum ConversationTitles {
     }
 
     public static func display(task: AgentTask, titles: [String: String]) -> String {
-        let generic = ["Codex 会话", "Claude Code 会话", "Claude 会话", "WorkBuddy 会话", "豆包 Agent 会话", "豆包 会话", "Antigravity 会话"]
+        let generic = ["Codex 会话", "Claude Code 会话", "Claude 会话", "WorkBuddy 会话", "豆包 Agent 会话", "豆包 会话", "Antigravity 会话", "Gemini 会话"]
         if task.profile.kind == .codex || ([AgentKind.workBuddy, .claude, .antigravity].contains(task.profile.kind) && generic.contains(task.title)),
            let session = task.sessionID, let title = titles[session] { return title }
         if generic.contains(task.title) {

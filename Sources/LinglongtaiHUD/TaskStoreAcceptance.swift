@@ -396,9 +396,9 @@ enum TaskStoreAcceptance {
         try emit(AgentEvent(type: "upsert", id: active, agent: "WorkBuddy", status: .completed,
                             createdAt: date, sourceEvent: "Stop"))
         store.consumeEvents()
-        check("ambient evidence: true completion retains ten-second feedback without an execution glyph", store.presentation == .medium &&
+        check("ambient evidence: true completion retains three-second feedback without an execution glyph", store.presentation == .medium &&
               store.activeTask?.id == active && !store.activeTaskIsExecuting && store.compactCountText.isEmpty && store.mediumStatusText == "已完成")
-        date.addTimeInterval(10)
+        date.addTimeInterval(3)
         store.refreshPresentation()
         check("ambient evidence: completion feedback expires despite unresolved history", store.presentation == .collapsed &&
               !store.hasLiveEvent && store.activeTask == nil && store.islandIconTasks.isEmpty && store.sortedTasks.count == 9)
@@ -810,7 +810,39 @@ enum TaskStoreAcceptance {
         }
         check("release store: approval support is limited to Claude Code and Codex",
               ApprovalRelay.supports(.claude) && ApprovalRelay.supports(.codex) &&
-              !ApprovalRelay.supports(.workBuddy) && !ApprovalRelay.supports(.doubao) && !ApprovalRelay.supports(.grokBot) && !ApprovalRelay.supports(.antigravity))
+              !ApprovalRelay.supports(.workBuddy) && !ApprovalRelay.supports(.doubao) && !ApprovalRelay.supports(.grokBot) && !ApprovalRelay.supports(.antigravity) && !ApprovalRelay.supports(.gemini))
+
+        // Hybrid Gemini verification: Gemini CLI hooks and Gemini Desktop polled turns
+        // stay isolated (desktop Superseding never clobbers CLI, and GeminiDesktopSilent counts as unknown/ended).
+        date = Date()
+        let gCliID = UUID()
+        let gDesk1 = UUID()
+        let gDesk2 = UUID()
+        try emit(AgentEvent(type: "upsert", id: gCliID, agent: "Gemini", title: "Gemini 会话", status: .running,
+                            createdAt: date, sourceEvent: "BeforeAgent", sessionID: "s_gcli"))
+        try emit(AgentEvent(type: "upsert", id: gDesk1, agent: "Gemini", title: "Gemini 会话", status: .running,
+                            createdAt: date.addingTimeInterval(1), sourceEvent: "GeminiDesktopTurn", sessionID: "s_gdesk"))
+        store.consumeEvents()
+        try emit(AgentEvent(type: "upsert", id: gDesk2, agent: "Gemini", title: "Gemini 会话", status: .running,
+                            createdAt: date.addingTimeInterval(2), sourceEvent: "GeminiDesktopTurn", sessionID: "s_gdesk"))
+        store.consumeEvents()
+        let gCliRow = store.tasks.first(where: { $0.id == gCliID })
+        let gDesk1Row = store.tasks.first(where: { $0.id == gDesk1 })
+        let gDesk2Row = store.tasks.first(where: { $0.id == gDesk2 })
+        check("release store: Gemini Desktop supersede marks prior desktop turn without affecting Gemini CLI hook turn",
+              gCliRow?.status == .running && gCliRow?.sourceEvent == "BeforeAgent" &&
+              gDesk1Row?.sourceEvent == "SupersededTrajectory" &&
+              gDesk2Row?.sourceEvent == "GeminiDesktopTurn" &&
+              store.currentActivityTasks.map(\.id).contains(gCliID) &&
+              store.currentActivityTasks.map(\.id).contains(gDesk2) &&
+              !store.currentActivityTasks.map(\.id).contains(gDesk1))
+        try emit(AgentEvent(type: "upsert", id: gDesk2, agent: "Gemini", title: "Gemini 会话", status: .running,
+                            createdAt: date.addingTimeInterval(3), sourceEvent: "GeminiDesktopSilent", sessionID: "s_gdesk"))
+        store.consumeEvents()
+        check("release store: GeminiDesktopSilent is shown as unknown/ended while Gemini CLI stays active",
+              !store.currentActivityTasks.map(\.id).contains(gDesk2) &&
+              store.currentActivityTasks.map(\.id).contains(gCliID) &&
+              store.tasks.first(where: { $0.id == gDesk2 }).map { store.displayedStatus(for: $0) == "结果未知" } == true)
         store.clearAllTasks()
     }
 
@@ -839,11 +871,11 @@ enum TaskStoreAcceptance {
 
         let longTask = UUID()
         try send(longTask, name: "UserPromptSubmit", status: .running)
-        check("new live task starts the ten-second medium presentation", store.presentation == .medium)
-        jump(to: 9.9)
-        check("initial task remains medium at 9.9 seconds", store.presentation == .medium)
-        jump(to: 10)
-        check("initial task becomes compact at exactly ten seconds", store.presentation == .compact && store.liveTasks.count == 1)
+        check("new live task starts the three-second medium presentation", store.presentation == .medium)
+        jump(to: 2.9)
+        check("initial task remains medium at 2.9 seconds", store.presentation == .medium)
+        jump(to: 3)
+        check("initial task becomes compact at exactly three seconds", store.presentation == .compact && store.liveTasks.count == 1)
 
         let beforeHover = store.tasks
         store.samplePointer(inside: true, at: 100)
@@ -868,12 +900,12 @@ enum TaskStoreAcceptance {
         jump(to: 1_811)
         try send(longTask, name: "UserPromptSubmit", status: .running)
         check("a new prompt starts a new medium interval even while the session is running", store.presentation == .medium)
-        jump(to: 1_819)
+        jump(to: 1_813)
         try send(longTask, name: "PostToolUse", status: .running)
-        jump(to: 1_820.9)
-        check("ordinary tools leave the original prompt deadline intact at 9.9 seconds", store.presentation == .medium)
-        jump(to: 1_821)
-        check("ordinary tools cannot extend the prompt deadline past ten seconds", store.presentation == .compact)
+        jump(to: 1_813.9)
+        check("ordinary tools leave the original prompt deadline intact at 2.9 seconds", store.presentation == .medium)
+        jump(to: 1_814)
+        check("ordinary tools cannot extend the prompt deadline past three seconds", store.presentation == .compact)
 
         jump(to: 1_822)
         try send(longTask, provider: .claude, name: "PermissionRequest", status: .waiting)
@@ -896,10 +928,10 @@ enum TaskStoreAcceptance {
         try send(longTask, name: "Stop", status: .completed)
         check("a real long-task ending displays its terminal state", store.presentation == .medium &&
               store.liveTasks.isEmpty && store.activeTask?.id == longTask && store.mediumStatusText == "已完成")
-        jump(to: 3_633.9)
-        check("terminal feedback remains medium at 9.9 seconds", store.presentation == .medium)
-        jump(to: 3_634)
-        check("an ended last task collapses at ten seconds", store.presentation == .collapsed && !store.hasLiveEvent)
+        jump(to: 3_626.9)
+        check("terminal feedback remains medium at 2.9 seconds", store.presentation == .medium)
+        jump(to: 3_627)
+        check("an ended last task collapses at three seconds", store.presentation == .collapsed && !store.hasLiveEvent)
         jump(to: 5_424)
         check("terminal history remains terminal after thirty minutes",
               store.tasks.first(where: { $0.id == longTask }).map { store.displayedStatus(for: $0) == "本轮已结束" } == true)
@@ -916,15 +948,15 @@ enum TaskStoreAcceptance {
         check("one terminal event highlights completion while another task remains active",
               store.presentation == .medium && store.liveTasks.map(\.id) == [remainingConcurrent] &&
               store.activeTask?.id == firstConcurrent && store.mediumStatusText == "已完成 · 1 项正在执行")
-        jump(to: 6_021.9)
-        check("mixed terminal feedback remains medium at 9.9 seconds", store.presentation == .medium)
-        jump(to: 6_022)
-        check("mixed terminal feedback returns to the remaining compact task at ten seconds",
+        jump(to: 6_014.9)
+        check("mixed terminal feedback remains medium at 2.9 seconds", store.presentation == .medium)
+        jump(to: 6_015)
+        check("mixed terminal feedback returns to the remaining compact task at three seconds",
               store.presentation == .compact && store.activeTask?.id == remainingConcurrent && store.hasLiveEvent)
         jump(to: 6_023)
         try send(remainingConcurrent, provider: .workBuddy, name: "StopFailure", status: .failed)
         check("a real failure receives terminal feedback", store.presentation == .medium && store.activeTask?.status == .failed)
-        jump(to: 6_033)
+        jump(to: 6_026)
         check("the final failed task collapses after terminal feedback", store.presentation == .collapsed && store.liveTasks.isEmpty)
 
         let closedSession = UUID()
@@ -934,10 +966,10 @@ enum TaskStoreAcceptance {
         try send(closedSession, name: "SessionEnd", status: .cancelled, type: "end-session")
         check("SessionEnd of a long active task receives the same terminal feedback",
               store.presentation == .medium && store.activeTask?.id == closedSession && store.mediumStatusText == "会话已关闭")
-        jump(to: 7_909.9)
-        check("SessionEnd feedback stays visible at 9.9 seconds", store.presentation == .medium)
-        jump(to: 7_910)
-        check("SessionEnd feedback collapses at ten seconds", store.presentation == .collapsed && !store.hasLiveEvent)
+        jump(to: 7_902.9)
+        check("SessionEnd feedback stays visible at 2.9 seconds", store.presentation == .medium)
+        jump(to: 7_903)
+        check("SessionEnd feedback collapses at three seconds", store.presentation == .collapsed && !store.hasLiveEvent)
 
         let beforeCalibration = store.tasks
         let connectionsBeforeCalibration = store.connections
@@ -1028,16 +1060,24 @@ enum TaskStoreAcceptance {
         jump(to: 8_341)
         store.previewCalibration(.compact)
         jump(to: 8_347)
-        check("compact calibration restores a still-active medium deadline", store.calibrationPreview == nil && store.presentation == .medium)
+        check("calibration does not extend an expired three-second start deadline", store.calibrationPreview == nil && store.presentation == .compact)
         jump(to: 8_350)
-        check("calibration does not extend the underlying ten-second task deadline", store.presentation == .compact)
-
+        try send(calibratedLiveTask, provider: .workBuddy, name: "Notification", status: .waiting)
+        jump(to: 8_351)
+        store.previewCalibration(.compact)
+        jump(to: 8_357)
+        check("compact calibration restores a still-active ten-second attention medium deadline", store.calibrationPreview == nil && store.presentation == .medium)
         jump(to: 8_360)
-        try send(calibratedLiveTask, name: "UserPromptSubmit", status: .running)
+        check("calibration does not extend the underlying ten-second attention deadline", store.presentation == .compact)
+        let dismissTask = UUID()
+        jump(to: 8_361)
+        try send(calibratedLiveTask, name: "Stop", status: .completed)
+        jump(to: 8_364)
+        try send(dismissTask, name: "UserPromptSubmit", status: .running)
         let beforeDismiss = store.tasks
-        if let task = store.tasks.first(where: { $0.id == calibratedLiveTask }) { store.dismissTask(task) }
+        if let task = store.tasks.first(where: { $0.id == dismissTask }) { store.dismissTask(task) }
         check("dismissing the last active row removes its local attention pulse",
-              store.presentation == .collapsed && !store.hasLiveEvent && store.tasks == beforeDismiss.filter { $0.id != calibratedLiveTask })
+              store.presentation == .collapsed && !store.hasLiveEvent && store.tasks == beforeDismiss.filter { $0.id != dismissTask })
         jump(to: 8_370)
         try send(UUID(), name: "UserPromptSubmit", status: .running)
         store.clearAllTasks()

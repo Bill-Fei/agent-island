@@ -109,6 +109,7 @@ final class TaskStore: ObservableObject {
         if codexPromptInApp(task) { return "在 Codex 里批准" }
         if task.profile.kind == .claude, ["PermissionRequest", "Notification"].contains(task.sourceEvent ?? "") { return "在 App 里处理" }
         if task.profile.kind == .antigravity { return "在 Antigravity 里处理" }
+        if task.profile.kind == .gemini { return "在 Gemini 里处理" }
         return nil
     }
 
@@ -127,7 +128,7 @@ final class TaskStore: ObservableObject {
         if task.status == .waiting && task.sourceEvent == "Notification", task.profile.kind == .claude {
             return "\(task.agent) 可能在等你确认，请回 App 查看"
         }
-        if task.sourceEvent == "PreToolUse",
+        if (task.sourceEvent == "PreToolUse" || task.sourceEvent == "BeforeTool"),
            let step = task.toolSteps.filter({ $0.state == .running }).max(by: { $0.updatedAt < $1.updatedAt }) {
             return step.label
         }
@@ -359,11 +360,21 @@ final class TaskStore: ObservableObject {
     private var doubaoTracker = DoubaoTracker()
     private var grokBotTracker = GrokBotTracker()
     private var antigravityTracker = AntigravityTracker()
+    private var geminiDesktopTracker = GeminiDesktopTracker()
     private var claudeChatObserver: ClaudeChatObserver?
     private var claudeChatTaskIDs: [String: UUID] = [:]
     private var lastDoubaoPoll = Date.distantPast
     private var doubaoPollInFlight = false
-    private static let doubaoPollInterval: TimeInterval = 3
+    private var lastGeminiDesktopPoll = Date.distantPast
+    private var geminiDesktopPollInFlight = false
+    /// Active polled tasks use a 0.75s cadence (matching the 0.8s timer tick) so
+    /// completions appear within <1s instead of trailing behind by 3s; idle
+    /// heavy pollers relax to 2s to keep background CPU low.
+    private static let fastLocalPollInterval: TimeInterval = 0.75
+    private static let idleLocalPollInterval: TimeInterval = 2.0
+    static let startMediumDuration: TimeInterval = 3
+    static let terminalMediumDuration: TimeInterval = 3
+    static let attentionMediumDuration: TimeInterval = 10
     private var lastProactivePoll = Date.distantPast
     private var proactivePollInFlight = false
     private var activeAgentGitRoots: [AgentKind: Set<String>] = [:]
@@ -484,7 +495,7 @@ final class TaskStore: ObservableObject {
             }
         }
         let latestDoubao = Dictionary(grouping: tasks.enumerated().filter {
-            $0.element.source.isLive && $0.element.profile.kind.isPolledLocally &&
+            $0.element.source.isLive && $0.element.isLocallyPolled &&
             $0.element.sessionID != nil && $0.element.sourceEvent != "SupersededTrajectory"
         }, by: { $0.element.sessionID! }).compactMapValues { group in
             group.max {
@@ -493,7 +504,7 @@ final class TaskStore: ObservableObject {
                     : $0.element.updatedAt < $1.element.updatedAt
             }?.element.id
         }
-        for index in tasks.indices where tasks[index].profile.kind.isPolledLocally {
+        for index in tasks.indices where tasks[index].isLocallyPolled {
             guard let session = tasks[index].sessionID, latestDoubao[session] != tasks[index].id,
                   [.queued, .running, .waiting].contains(tasks[index].status) else { continue }
             ongoingTaskIDs.remove(tasks[index].id)
@@ -908,6 +919,7 @@ final class TaskStore: ObservableObject {
         // Doubao has no hook to call back from; its state arrives by trajectory.
         if kind == .doubao { return "读本地轨迹" }
         if kind == .grokBot || kind == .antigravity { return "读本地状态" }
+        if kind == .gemini { return connections[kind.rawValue] == nil ? "读本地状态 / Hook" : "收到过回调" }
         return connections[kind.rawValue] == nil ? "未收到回调" : "收到过回调"
     }
 
@@ -1185,7 +1197,7 @@ final class TaskStore: ObservableObject {
         selectedTaskID = task.id
         consumeEvents()
         reconcileOngoingTasks(terminalStates: Self.hookTerminalStates())
-        if task.profile.kind.isPolledLocally {
+        if task.isLocallyPolled || task.profile.kind == .gemini {
             consumeDoubaoTrajectories(force: true)
         }
         if task.sourceEvent?.hasPrefix("ClaudeChat") == true {
@@ -1487,13 +1499,49 @@ final class TaskStore: ObservableObject {
         }
     }
 
-    /// Doubao, Grok Bot and Antigravity expose no observer hook, so their local
-    /// records are polled instead. Acceptance runs are in-memory only and never
-    /// read the personal directory.
+    /// Doubao, Grok Bot, Antigravity and Gemini Desktop expose no observer hook,
+    /// so their local records are polled instead. Acceptance runs are in-memory
+    /// only and never read personal directories.
     private func consumeDoubaoTrajectories(force: Bool = false) {
-        guard !isIsolatedRun, !demoPreviewActive, !doubaoPollInFlight else { return }
+        guard !isIsolatedRun, !demoPreviewActive else { return }
         let current = now()
-        guard force || current.timeIntervalSince(lastDoubaoPoll) >= Self.doubaoPollInterval else { return }
+
+        // Gemini Desktop log tailing is an O(1) fstat + incremental pread (~0.2ms),
+        // so it can safely run on every 0.8s tick for sub-second start/stop response.
+        if !geminiDesktopPollInFlight,
+           force || current.timeIntervalSince(lastGeminiDesktopPoll) >= Self.fastLocalPollInterval {
+            lastGeminiDesktopPoll = current
+            geminiDesktopPollInFlight = true
+            let geminiTracker = geminiDesktopTracker
+            Task { @MainActor [weak self] in
+                let result = await Task.detached(priority: .utility) {
+                    var geminiTracker = geminiTracker
+                    let events = geminiTracker.poll(now: current)
+                    return (geminiTracker, events)
+                }.value
+                guard let self else { return }
+                self.geminiDesktopTracker = result.0
+                self.geminiDesktopPollInFlight = false
+                guard !result.1.isEmpty else { return }
+                var didChange = false
+                for event in result.1 {
+                    didChange = self.apply(event, observedOngoing: true) || didChange
+                    UsageDashboardStore.shared.recordLocalPolledEvent(event)
+                }
+                if didChange {
+                    self.saveTasksInBackground()
+                    self.refreshPresentation()
+                }
+            }
+        }
+
+        // Doubao, Grok Bot and Antigravity poll at fast cadence (0.75s) whenever one
+        // of their tasks is actively running to avoid post-completion lag, and relax
+        // to 2.0s while idle to keep steady-state CPU low.
+        let hasActiveHeavyPolledTask = currentActivityTasks.contains { $0.profile.kind.isPolledLocally }
+        let heavyInterval = hasActiveHeavyPolledTask ? Self.fastLocalPollInterval : Self.idleLocalPollInterval
+        guard !doubaoPollInFlight,
+              force || current.timeIntervalSince(lastDoubaoPoll) >= heavyInterval else { return }
         lastDoubaoPoll = current
         doubaoPollInFlight = true
         let tracker = doubaoTracker
@@ -1504,7 +1552,9 @@ final class TaskStore: ObservableObject {
                 var tracker = tracker
                 var grokTracker = grokTracker
                 var agyTracker = agyTracker
-                let events = tracker.poll(now: current) + grokTracker.poll(now: current) + agyTracker.poll(now: current)
+                let events = tracker.poll(now: current)
+                    + grokTracker.poll(now: current)
+                    + agyTracker.poll(now: current)
                 return (tracker, grokTracker, agyTracker, events)
             }.value
             guard let self else { return }
@@ -1558,7 +1608,7 @@ final class TaskStore: ObservableObject {
                 tasks[index].updatedAt = date
                 ongoingTaskIDs.remove(tasks[index].id)
                 if abs(now().timeIntervalSince(date)) <= 120 {
-                    mediumUntil = now().addingTimeInterval(10)
+                    mediumUntil = now().addingTimeInterval(Self.terminalMediumDuration)
                     eventPulseUntil = mediumUntil
                     highlightedTaskID = tasks[index].id
                 }
@@ -1713,11 +1763,12 @@ final class TaskStore: ObservableObject {
                 } else if isFresh(current) || (observedOngoing && !Self.unknownResultEvents.contains(current.sourceEvent ?? "")) {
                     ongoingTaskIDs.insert(id)
                 }
-                // Doubao's trajectory represents one current turn per session.
-                // A newer boundary supersedes old unresolved rows, but is NOT
-                // proof that those old rows completed or were cancelled.
-                if current.profile.kind.isPolledLocally, let session = current.sessionID {
+                // Locally polled logs/trajectories represent one current turn per
+                // session. A newer boundary supersedes old unresolved rows, but is
+                // NOT proof that those old rows completed or were cancelled.
+                if current.isLocallyPolled, let session = current.sessionID {
                     for index in tasks.indices where tasks[index].id != id &&
+                        tasks[index].isLocallyPolled &&
                         tasks[index].profile.kind == current.profile.kind && tasks[index].sessionID == session &&
                         tasks[index].updatedAt <= current.updatedAt &&
                         [.queued, .running, .waiting].contains(tasks[index].status) {
@@ -1727,7 +1778,7 @@ final class TaskStore: ObservableObject {
                 }
             }
             demoPreviewActive = false
-            let important = previousStatus == nil || event.sourceEvent == "UserPromptSubmit" ||
+            let important = previousStatus == nil || event.sourceEvent == "UserPromptSubmit" || event.sourceEvent == "BeforeAgent" ||
                 (!previouslyNeededAttention && tasks.first(where: { $0.id == id }).map { needsUserAttention($0) } == true) ||
                 (event.approvalRequestID != nil && event.approvalRequestID != previousApproval) ||
                 (event.status != previousStatus && [.waiting, .completed, .failed, .cancelled].contains(event.status ?? .running))
@@ -1739,12 +1790,18 @@ final class TaskStore: ObservableObject {
                 $0.approvalRequestID != nil && !needsUserAttention($0)
             } ?? false
             if important && !permissionCheckOnly && !settlingClaudeNotification && !settlingApprovalRequest,
-               tasks.first(where: { $0.id == id }).map({ isFresh($0) }) == true,
+               let currentTask = tasks.first(where: { $0.id == id }),
+               isFresh(currentTask),
                let createdAt = event.createdAt, abs(now().timeIntervalSince(createdAt)) <= 120 {
-                mediumUntil = now().addingTimeInterval(10)
+                let isAttention = needsUserAttention(currentTask)
+                let isTerminal = [.completed, .failed, .cancelled].contains(currentTask.status)
+                let duration = isAttention
+                    ? Self.attentionMediumDuration
+                    : (isTerminal ? Self.terminalMediumDuration : Self.startMediumDuration)
+                mediumUntil = now().addingTimeInterval(duration)
                 eventPulseUntil = mediumUntil
                 highlightedTaskID = id
-                attentionPulseTaskID = tasks.first(where: { $0.id == id }).map { needsUserAttention($0) } == true ? id : nil
+                attentionPulseTaskID = isAttention ? id : nil
             }
             if selectedTaskID == nil { selectedTaskID = id }
             let agentName = tasks.first(where: { $0.id == id })?.agent ?? "Agent"
@@ -1815,7 +1872,7 @@ final class TaskStore: ObservableObject {
             guard needsUserAttention(task), task.approvalRequestID == nil,
                   surfacedClaudeNotifications[task.id] != start else { continue }
             surfacedClaudeNotifications[task.id] = start
-            mediumUntil = now().addingTimeInterval(10)
+            mediumUntil = now().addingTimeInterval(Self.attentionMediumDuration)
             eventPulseUntil = mediumUntil
             highlightedTaskID = task.id
             attentionPulseTaskID = task.id
@@ -1824,7 +1881,7 @@ final class TaskStore: ObservableObject {
             guard let request = approvalRequest(for: task), needsUserAttention(task),
                   !surfacedApprovalRequests.contains(request.id) else { continue }
             surfacedApprovalRequests.insert(request.id)
-            mediumUntil = now().addingTimeInterval(10)
+            mediumUntil = now().addingTimeInterval(Self.attentionMediumDuration)
             eventPulseUntil = mediumUntil
             highlightedTaskID = task.id
             attentionPulseTaskID = task.id
@@ -1885,7 +1942,7 @@ final class TaskStore: ObservableObject {
         if !meetingMutedNow, let alert = activeProactiveAlert,
            surfacedProactiveMarks[alert.id] != alert.severityWatermark {
             surfacedProactiveMarks[alert.id] = alert.severityWatermark
-            mediumUntil = max(mediumUntil, now().addingTimeInterval(10))
+            mediumUntil = max(mediumUntil, now().addingTimeInterval(Self.attentionMediumDuration))
             eventPulseUntil = mediumUntil
             if let taskID = alert.involvedTaskIDs.first {
                 highlightedTaskID = taskID
@@ -2018,7 +2075,7 @@ final class TaskStore: ObservableObject {
     }
 
     /// Sources that report they cannot resolve a turn; shown as 结果未知.
-    private static let unknownResultEvents: Set<String> = ["DoubaoSilent", "DoubaoAbandoned", "GrokBotSilent", "AntigravitySilent", "AmbiguousTurn", "ClaudeChatUnknown", "CodexUnconfirmed"]
+    private static let unknownResultEvents: Set<String> = ["DoubaoSilent", "DoubaoAbandoned", "GrokBotSilent", "AntigravitySilent", "GeminiDesktopSilent", "GeminiDesktopAbandoned", "AmbiguousTurn", "ClaudeChatUnknown", "CodexUnconfirmed"]
 
     /// Started, without terminal evidence, and not reported unknown. Hook
     /// providers stay quiet during long tool runs, so silence alone does not
@@ -2029,7 +2086,7 @@ final class TaskStore: ObservableObject {
               !Self.unknownResultEvents.contains(task.sourceEvent ?? ""),
               !["SupersededTrajectory", "HookTrackingEnded"].contains(task.sourceEvent ?? "") else { return false }
         let age = now().timeIntervalSince(task.updatedAt)
-        let limit = task.profile.kind.isPolledLocally ? DoubaoTrajectory.staleAfter : AgentActivityMotion.unresolvedLimit
+        let limit = task.isLocallyPolled ? DoubaoTrajectory.staleAfter : AgentActivityMotion.unresolvedLimit
         return age >= -5 && age <= limit
     }
 
@@ -2037,7 +2094,7 @@ final class TaskStore: ObservableObject {
         let age = now().timeIntervalSince(task.updatedAt)
         guard !Self.unknownResultEvents.contains(task.sourceEvent ?? ""),
               !["SupersededTrajectory", "HookTrackingEnded"].contains(task.sourceEvent ?? "") else { return false }
-        let limit = task.profile.kind.isPolledLocally ? DoubaoTrajectory.staleAfter : 120
+        let limit = task.isLocallyPolled ? DoubaoTrajectory.staleAfter : 120
         return age >= -5 && age <= limit
     }
 

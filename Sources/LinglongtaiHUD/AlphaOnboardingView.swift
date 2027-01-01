@@ -41,7 +41,9 @@ struct AlphaOnboardingView: View {
                         Toggle(isOn: Binding(get: { setup.selected.contains(kind) }, set: { value in
                             if value { setup.selected.insert(kind) } else { setup.selected.remove(kind) }
                         })) {
-                            Text(kind == .claude ? L("Claude Code（不是 Claude Chat）") : L(kind.displayName))
+                            Text(kind == .claude ? L("Claude Code（不是 Claude Chat）")
+                                : kind == .gemini ? L("Gemini CLI（桌面版自动只读）")
+                                : L(kind.displayName))
                         }
                         Spacer()
                         Text(L(setup.diagnostics[kind] ?? "正在检查接入"))
@@ -69,7 +71,7 @@ struct AlphaOnboardingView: View {
                     .font(.callout).foregroundStyle(.secondary)
                 ForEach(IntegrationConfiguration.providers, id: \.self) { kind in
                     HStack {
-                        Text(kind == .claude ? "Claude Code" : L(kind.displayName))
+                        Text(kind == .claude ? "Claude Code" : kind == .gemini ? "Gemini CLI" : L(kind.displayName))
                         Spacer()
                         if let date = store.connections[kind.rawValue] {
                             Text("最近收到 ").foregroundStyle(.secondary)

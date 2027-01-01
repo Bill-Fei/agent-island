@@ -5,7 +5,7 @@ import Foundation
 /// prompt, tool input/output, notification text, cwd, or environment variables.
 public enum HookEventMapper {
     public static func map(provider: AgentKind, payload: Data, now: Date = Date()) -> AgentEvent? {
-        guard [.codex, .claude, .workBuddy].contains(provider), payload.count <= 1_048_576,
+        guard [.codex, .claude, .workBuddy, .gemini].contains(provider), payload.count <= 1_048_576,
               let input = try? JSONSerialization.jsonObject(with: payload) as? [String: Any],
               let name = input["hook_event_name"] as? String,
               let session = input["session_id"] as? String,
@@ -28,15 +28,15 @@ public enum HookEventMapper {
         let detail: String
         switch name {
         case "SessionStart": type = "connection"; status = nil; detail = "已收到会话连接事件"
-        case "UserPromptSubmit": status = .running; detail = "正在处理本轮请求"
-        case "PreToolUse": status = .running; detail = "正在执行工具步骤"
-        case "PostToolUse": status = .running; detail = "工具已返回，正在处理本轮请求"
+        case "UserPromptSubmit", "BeforeAgent": status = .running; detail = "正在处理本轮请求"
+        case "PreToolUse", "BeforeTool": status = .running; detail = "正在执行工具步骤"
+        case "PostToolUse", "AfterTool": status = .running; detail = "工具已返回，正在处理本轮请求"
         case "PostToolUseFailure": status = .running; detail = "工具返回错误，等待应用继续处理"
         case "PermissionRequest": status = .waiting; detail = "正在核对工具权限"
         case "Notification":
-            guard ["permission_prompt", "elicitation_dialog", "agent_needs_input"].contains(input["notification_type"] as? String ?? "") else { return nil }
+            guard ["permission_prompt", "elicitation_dialog", "agent_needs_input", "ToolPermission"].contains(input["notification_type"] as? String ?? "") else { return nil }
             status = .waiting; detail = "应用正在等待你的确认"
-        case "Stop": status = .completed; detail = "本轮响应已结束"
+        case "Stop", "AfterAgent": status = .completed; detail = "本轮响应已结束"
         case "StopFailure": status = .failed; detail = "本轮响应发生错误，请查看原应用"
         case "Interrupt": status = .cancelled; detail = "本轮响应已中断"
         case "SessionEnd": type = "end-session"; status = .cancelled; detail = "会话已关闭"
@@ -48,7 +48,7 @@ public enum HookEventMapper {
                           requiresApproval: status == .waiting, colorHex: provider.colorHex,
                           createdAt: now, sourceEvent: name, sessionID: sessionID, turnID: turnID,
                           legacySessionID: legacyID)
-        if ["PreToolUse", "PostToolUse", "PostToolUseFailure"].contains(name) {
+        if ["PreToolUse", "PostToolUse", "PostToolUseFailure", "BeforeTool", "AfterTool"].contains(name) {
             event.toolLabel = ToolStep.label(for: input["tool_name"] as? String)
             if let toolID = (input["tool_use_id"] ?? input["call_id"]) as? String, validIdentifier(toolID) {
                 event.toolStepID = "tool_" + IdentityDigest.digest(namespace: "tool-v1", components: [sessionID, turnID ?? "", toolID])

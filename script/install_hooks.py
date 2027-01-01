@@ -12,10 +12,19 @@ import tempfile
 
 
 COMMON_EVENTS = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PermissionRequest", "PostToolUse", "Stop", "SessionEnd"]
+GEMINI_EVENTS = ["SessionStart", "BeforeAgent", "BeforeTool", "AfterTool", "Notification", "AfterAgent", "SessionEnd"]
 PROVIDERS = {
     "codex": (".codex/hooks.json", COMMON_EVENTS + ["Interrupt"]),
     "claude": (".claude/settings.json", COMMON_EVENTS + ["Notification", "StopFailure", "PostToolUseFailure"]),
     "work-buddy": (".workbuddy/settings.json", COMMON_EVENTS + ["Notification"]),
+    "gemini": (".gemini/settings.json", GEMINI_EVENTS),
+}
+
+# Gemini CLI interprets hook `timeout` in milliseconds (default 60000 ms),
+# while Codex, Claude Code and WorkBuddy interpret `timeout` in seconds.
+OBSERVER_TIMEOUTS = {"gemini": 5000}
+NOTIFICATION_MATCHERS = {
+    "gemini": "ToolPermission|permission_prompt|elicitation_dialog|agent_needs_input",
 }
 
 
@@ -116,12 +125,16 @@ def main():
                     kept.append(new_group)
             hooks[event] = kept
         if not args.uninstall:
+            observer_timeout = OBSERVER_TIMEOUTS.get(provider, 2)
+            notification_matcher = NOTIFICATION_MATCHERS.get(
+                provider, "permission_prompt|elicitation_dialog|agent_needs_input"
+            )
             for event in events:
-                group = {"hooks": [{"type": "command", "command": command, "timeout": 2}]}
+                group = {"hooks": [{"type": "command", "command": command, "timeout": observer_timeout}]}
                 if keeps_relay and provider in RELAY_TIMEOUTS and event == "PermissionRequest":
                     group["hooks"][0].update(command=command + " --approval-relay", timeout=RELAY_TIMEOUTS[provider])
                 if event == "Notification":
-                    group["matcher"] = "permission_prompt|elicitation_dialog|agent_needs_input"
+                    group["matcher"] = notification_matcher
                 hooks.setdefault(event, []).append(group)
         settings["hooks"] = {event: groups for event, groups in hooks.items() if groups}
         updated = (json.dumps(settings, ensure_ascii=False, indent=2) + "\n").encode()

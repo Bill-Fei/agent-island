@@ -406,6 +406,45 @@ func runUsageTelemetryChecks(check: (String, Bool) -> Void) {
               afterOrca.records.first?.attribution == .antigravity &&
               afterOrca.records.first?.tokens.total == 48_900 &&
               afterOrca.localTurnDates.count == 1)
+
+        // 13. Gemini CLI session-*.json token scanner & Magpie gemini attribution
+        let geminiTmpDir = scanRoot.appendingPathComponent("gemini-tmp", isDirectory: true)
+        let geminiChatsDir = geminiTmpDir.appendingPathComponent("projhash123/chats", isDirectory: true)
+        try FileManager.default.createDirectory(at: geminiChatsDir, withIntermediateDirectories: true)
+        let geminiSessionJSON = """
+        {
+          "sessionId": "gcli-sess-01",
+          "projectHash": "projhash123",
+          "startTime": "\(iso.string(from: now.addingTimeInterval(-120)))",
+          "lastUpdated": "\(iso.string(from: now.addingTimeInterval(-10)))",
+          "messages": [
+            {"id":"u1","timestamp":"\(iso.string(from: now.addingTimeInterval(-100)))","type":"user","content":"GEMINI_SECRET_PROMPT"},
+            {"id":"g1","timestamp":"\(iso.string(from: now.addingTimeInterval(-80)))","type":"gemini","model":"gemini-2.5-pro","content":"GEMINI_SECRET_REPLY","tokens":{"input":20000,"output":400,"cached":15000,"thoughts":300,"tool":200,"total":20900}},
+            {"id":"e1","timestamp":"\(iso.string(from: now.addingTimeInterval(-20)))","type":"error","content":"ignore me"}
+          ]
+        }
+        """
+        try Data(geminiSessionJSON.utf8).write(to: geminiChatsDir.appendingPathComponent("session-2026-12-24T04-00-abc.json"))
+        let geminiRoots = ModelTokenUsageScanner.SourceRoots(
+            magpieDirectory: emptyDir,
+            claudeProjectsDirectory: emptyDir,
+            codexSessionsDirectory: emptyDir,
+            antigravityRoots: [],
+            grokBotDirectory: emptyDir,
+            geminiCLITmpDirectory: geminiTmpDir
+        )
+        var geminiScanner = ModelTokenUsageScanner(roots: geminiRoots, lookbackDays: 35, stateURL: scanRoot.appendingPathComponent("gemini-state.json"))
+        let geminiScan = geminiScanner.scan(now: now, windowDays: 7, skipBuildIfUnchanged: false, persistImmediately: true)
+        let gRec = geminiScan.records.first
+        check("scanner: Gemini CLI session JSON extracts disjoint tokens (uncached+tool, output+thoughts, cached) and Magpie maps gemini",
+              geminiScan.records.count == 1 &&
+              gRec?.source == .geminiCLI &&
+              gRec?.attribution == .gemini &&
+              gRec?.modelID == "gemini-2.5-pro" &&
+              gRec?.tokens == TokenCounts(input: 5200, output: 700, cacheRead: 15000, cacheWrite: 0) &&
+              gRec?.tokens.total == 20900 &&
+              gRec?.reasoningOutput == 300 &&
+              UsageAttribution.fromMagpieAgent("gemini-cli") == .gemini)
     } catch {
         check("perf: incremental ledger & fast-path scanner check threw unexpectedly", false)
     }

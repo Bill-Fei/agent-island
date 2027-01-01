@@ -3,14 +3,25 @@ import Foundation
 /// Allowlisted observer configuration. Never changes provider trust or replies
 /// to permission requests. Shared by native setup and isolated fixture checks.
 public enum IntegrationConfiguration {
-    public static let providers: [AgentKind] = [.codex, .claude, .workBuddy]
+    public static let providers: [AgentKind] = [.codex, .claude, .workBuddy, .gemini]
     public static func relativePath(for provider: AgentKind) -> String? {
         switch provider {
         case .codex: return ".codex/hooks.json"
         case .claude: return ".claude/settings.json"
         case .workBuddy: return ".workbuddy/settings.json"
+        case .gemini: return ".gemini/settings.json"
         default: return nil
         }
+    }
+    /// Gemini CLI interprets hook `timeout` in milliseconds (default 60000 ms),
+    /// while Codex, Claude Code and WorkBuddy interpret `timeout` in seconds.
+    public static func observerTimeout(for provider: AgentKind) -> Int {
+        provider == .gemini ? 5000 : 2
+    }
+    public static func notificationMatcher(for provider: AgentKind) -> String {
+        provider == .gemini
+            ? "ToolPermission|permission_prompt|elicitation_dialog|agent_needs_input"
+            : "permission_prompt|elicitation_dialog|agent_needs_input"
     }
     public static func shellQuote(_ value: String) -> String {
         "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
@@ -86,6 +97,7 @@ public enum IntegrationConfiguration {
         case .codex: return common + ["Interrupt"]
         case .claude: return common + ["Notification", "StopFailure", "PostToolUseFailure"]
         case .workBuddy: return common + ["Notification"]
+        case .gemini: return ["SessionStart", "BeforeAgent", "BeforeTool", "AfterTool", "Notification", "AfterAgent", "SessionEnd"]
         default: return []
         }
     }
@@ -194,13 +206,15 @@ public enum IntegrationConfiguration {
             else { hooks[event] = remaining }
         }
         if !uninstall {
+            let expectedTimeout = observerTimeout(for: provider)
+            let expectedMatcher = notificationMatcher(for: provider)
             for event in events(for: provider) {
                 var groups = hooks[event] as? [[String: Any]] ?? []
-                var group: [String: Any] = ["hooks": [["type": "command", "command": command(binary: binary, provider: provider), "timeout": 2]]]
+                var group: [String: Any] = ["hooks": [["type": "command", "command": command(binary: binary, provider: provider), "timeout": expectedTimeout]]]
                 if keepsRelay && event == "PermissionRequest" {
                     group["hooks"] = [["type": "command", "command": command(binary: binary, provider: provider) + " --approval-relay", "timeout": 50]]
                 }
-                if event == "Notification" { group["matcher"] = "permission_prompt|elicitation_dialog|agent_needs_input" }
+                if event == "Notification" { group["matcher"] = expectedMatcher }
                 groups.append(group)
                 hooks[event] = groups
             }
@@ -215,6 +229,8 @@ public enum IntegrationConfiguration {
               let settings = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let hooks = settings["hooks"] as? [String: Any] else { return false }
         let owned = ownedCommands(binary: binary, provider: provider)
+        let expectedTimeout = observerTimeout(for: provider)
+        let expectedMatcher = notificationMatcher(for: provider)
         return events(for: provider).allSatisfy { event in
             guard let groups = hooks[event] as? [[String: Any]] else { return false }
             return groups.contains { group in
@@ -225,9 +241,9 @@ public enum IntegrationConfiguration {
                     let isRelay = command.hasSuffix(" --approval-relay")
                     if isRelay {
                         guard provider == .claude, event == "PermissionRequest", entry["timeout"] as? Int == 50 else { return false }
-                    } else if entry["timeout"] as? Int != 2 { return false }
+                    } else if entry["timeout"] as? Int != expectedTimeout { return false }
                     if event == "Notification" {
-                        return group["matcher"] as? String == "permission_prompt|elicitation_dialog|agent_needs_input"
+                        return group["matcher"] as? String == expectedMatcher
                     }
                     return true
                 }

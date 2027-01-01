@@ -17,6 +17,7 @@ enum HUDColorTokens {
     static let workBuddy = Color(red: 0.20, green: 0.84, blue: 0.62)
     static let grokBot = Color(red: 0.78, green: 0.85, blue: 0.93)
     static let antigravity = Color(red: 0.36, green: 0.78, blue: 1.00)
+    static let gemini = Color(red: 0.31, green: 0.55, blue: 1.00)
     static let custom = Color(red: 0.64, green: 0.68, blue: 0.76)
 
     static let codexSurface = Color(red: 0.06, green: 0.12, blue: 0.24)
@@ -25,6 +26,7 @@ enum HUDColorTokens {
     static let workBuddySurface = Color(red: 0.03, green: 0.19, blue: 0.15)
     static let grokBotSurface = Color(red: 0.10, green: 0.13, blue: 0.17)
     static let antigravitySurface = Color(red: 0.04, green: 0.16, blue: 0.22)
+    static let geminiSurface = Color(red: 0.05, green: 0.10, blue: 0.24)
 
     static func agent(_ kind: AgentKind) -> Color {
         switch kind {
@@ -34,6 +36,7 @@ enum HUDColorTokens {
         case .workBuddy: return workBuddy
         case .grokBot: return grokBot
         case .antigravity: return antigravity
+        case .gemini: return gemini
         case .custom: return custom
         }
     }
@@ -46,6 +49,7 @@ enum HUDColorTokens {
         case .workBuddy: return workBuddySurface
         case .grokBot: return grokBotSurface
         case .antigravity: return antigravitySurface
+        case .gemini: return geminiSurface
         case .custom: return Color.black.opacity(0.22)
         }
     }

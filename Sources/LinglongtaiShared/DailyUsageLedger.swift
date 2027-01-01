@@ -307,7 +307,8 @@ public struct HookEventLedgerState: Sendable {
     public mutating func consume(_ event: AgentEvent) {
         guard let date = event.createdAt,
               let rawAgent = event.agent,
-              event.sourceEvent != nil else { return }
+              let sourceEvent = event.sourceEvent,
+              !sourceEvent.hasPrefix("GeminiDesktop") else { return }
         let agent = AgentKind.resolve(rawAgent)
         guard IntegrationConfiguration.providers.contains(agent) else { return }
 
@@ -350,7 +351,8 @@ public struct HookEventLedgerState: Sendable {
         if let old = event.replacesTaskID, let val = active.removeValue(forKey: old) {
             active[id] = val
         }
-        if event.sourceEvent == "UserPromptSubmit" && agent == .claude && event.sessionID != nil {
+        if (sourceEvent == "UserPromptSubmit" || sourceEvent == "BeforeAgent") &&
+            (agent == .claude || agent == .gemini) && event.sessionID != nil {
             for (old, val) in active where old != id && val.session == event.sessionID {
                 active.removeValue(forKey: old)
                 unknownDays.append(date)
@@ -557,7 +559,9 @@ public enum DailyUsageAggregator {
         for (agent, date) in liveLocalExtracted.turns where date <= now {
             let key = dayKey(for: date, calendar: calendar)
             // Avoid double-counting Antigravity/Grok turns already read from local files.
-            if agent == .doubao {
+            // Gemini entries in `liveLocalExtracted` come strictly from Gemini Desktop
+            // polled logs, completely disjoint from Gemini CLI hooks in `hookTurns`.
+            if agent == .doubao || agent == .gemini {
                 turnsByDay[key, default: [:]][agent.rawValue, default: 0] += 1
             }
         }

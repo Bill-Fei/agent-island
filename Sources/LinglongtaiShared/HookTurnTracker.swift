@@ -58,12 +58,14 @@ public struct HookTurnTracker: Codable, Sendable {
         guard event.type == "upsert", let status = event.status else { return [] }
         let terminal = [.completed, .failed, .cancelled].contains(status)
 
+        let isPromptStart = name == "UserPromptSubmit" || name == "BeforeAgent"
+
         if let turnID = event.turnID {
             var routed = event
             if let previous = session.turns[turnID], previous.isTerminal { return [] }
             if let date = event.createdAt, let previousDate = session.turns[turnID]?.updatedAt, date < previousDate { return [] }
             if session.turns[turnID] == nil, !session.ambiguous,
-               name != "UserPromptSubmit", session.active.count == 1,
+               !isPromptStart, session.active.count == 1,
                let anonymous = session.active.first, !anonymous.value.isNative {
                 routed.replacesTaskID = anonymous.value.id
                 session.turns.removeValue(forKey: anonymous.key)
@@ -79,11 +81,11 @@ public struct HookTurnTracker: Codable, Sendable {
             return [routed]
         }
 
-        if name == "UserPromptSubmit" {
-            // Claude Code runs one round per session, and an interrupted round
-            // never sends Stop. Its next prompt retires earlier anonymous rounds
-            // (no reason recorded) instead of leaving the session ambiguous.
-            if event.agent == AgentKind.claude.displayName {
+        if isPromptStart {
+            // Claude Code and Gemini CLI run one round per session, and an
+            // interrupted round never sends Stop/AfterAgent. The next prompt
+            // retires earlier anonymous rounds instead of leaving the session ambiguous.
+            if event.agent == AgentKind.claude.displayName || event.agent == AgentKind.gemini.displayName {
                 for (key, turn) in session.active where !turn.isNative {
                     session.turns[key]?.isTerminal = true
                     session.turns[key]?.updatedAt = event.createdAt

@@ -8,6 +8,7 @@ public enum AgentKind: String, Codable, CaseIterable, Hashable, Sendable {
     case workBuddy = "work-buddy"
     case grokBot = "grok-bot"
     case antigravity
+    case gemini
     case custom
 
     /// No hook channel: state is read from the app's own local records.
@@ -21,6 +22,7 @@ public enum AgentKind: String, Codable, CaseIterable, Hashable, Sendable {
         case .workBuddy: return "WorkBuddy"
         case .grokBot: return "Grok Bot"
         case .antigravity: return "Antigravity"
+        case .gemini: return "Gemini"
         case .custom: return "Agent"
         }
     }
@@ -33,6 +35,7 @@ public enum AgentKind: String, Codable, CaseIterable, Hashable, Sendable {
         case .workBuddy: return "Work Buddy Agent"
         case .grokBot: return "Grok Bot"
         case .antigravity: return "Antigravity Agent"
+        case .gemini: return "Gemini"
         case .custom: return "Local Agent"
         }
     }
@@ -45,6 +48,7 @@ public enum AgentKind: String, Codable, CaseIterable, Hashable, Sendable {
         case .workBuddy: return "#33D69F"
         case .grokBot: return "#D9E4F2"
         case .antigravity: return "#5CC8FF"
+        case .gemini: return "#4F8BFF"
         case .custom: return "#9EA8B9"
         }
     }
@@ -57,6 +61,7 @@ public enum AgentKind: String, Codable, CaseIterable, Hashable, Sendable {
         case .workBuddy: return "person.2.fill"
         case .grokBot: return "bolt.horizontal.circle.fill"
         case .antigravity: return "circle.hexagongrid.fill"
+        case .gemini: return "sparkle"
         case .custom: return "circle.dashed"
         }
     }
@@ -76,6 +81,7 @@ public enum AgentKind: String, Codable, CaseIterable, Hashable, Sendable {
         case "workbuddy", "wb": return .workBuddy
         case "grok", "grokbot", "xai", "xaibot", "anyspheresand", "com.anysphere.sand": return .grokBot
         case "antigravity", "googleantigravity", "antigravityide", "agy", "com.google.antigravity", "com.google.antigravityide": return .antigravity
+        case "gemini", "geminicli", "googlegemini", "com.google.geminimacos": return .gemini
         default: return .custom
         }
     }
@@ -104,7 +110,7 @@ public struct AgentProfile: Equatable, Sendable {
 }
 
 public enum AgentCatalog {
-    public static let supportedKinds: [AgentKind] = [.codex, .claude, .doubao, .workBuddy, .grokBot, .antigravity]
+    public static let supportedKinds: [AgentKind] = [.codex, .claude, .doubao, .workBuddy, .grokBot, .antigravity, .gemini]
 
     public static func profile(for rawName: String) -> AgentProfile {
         let kind = AgentKind.resolve(rawName)
@@ -197,17 +203,24 @@ public struct AgentTask: Codable, Identifiable, Equatable, Sendable {
         case .completed: return sourceEvent == nil ? status.label : "本轮已结束"
         case .failed: return sourceEvent == nil ? status.label : "本轮响应失败"
         case .cancelled:
-            if sourceEvent == "DoubaoAbandoned" { return "已停止跟踪 · 状态未知" }
+            if sourceEvent == "DoubaoAbandoned" || sourceEvent == "GeminiDesktopAbandoned" { return "已停止跟踪 · 状态未知" }
             if sourceEvent == "SessionEnd" { return "会话已关闭" }
             return sourceEvent == nil ? status.label : "本轮已中断"
         case .queued, .running, .waiting:
-            if sourceEvent == "DoubaoSilent" { return "状态未知" }
+            if sourceEvent == "DoubaoSilent" || sourceEvent == "GeminiDesktopSilent" { return "状态未知" }
             if sourceEvent == "AmbiguousTurn" { return "结果未知" }
             if status == .waiting { return "等待确认" }
             if status == .queued { return status.label }
-            if sourceEvent == "PreToolUse" { return "执行工具" }
+            if sourceEvent == "PreToolUse" || sourceEvent == "BeforeTool" { return "执行工具" }
             return sourceEvent == nil ? status.label : "处理中"
         }
+    }
+
+    /// True when this specific task comes from a locally polled app log or
+    /// store rather than a hook callback (includes Gemini Desktop, while
+    /// keeping Gemini CLI hook tasks on the hook lifecycle).
+    public var isLocallyPolled: Bool {
+        profile.kind.isPolledLocally || (sourceEvent?.hasPrefix("GeminiDesktop") == true)
     }
 
     private enum CodingKeys: String, CodingKey {

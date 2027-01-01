@@ -253,7 +253,7 @@ struct LinglongtaiCtl {
                 if let agentID = object?["agent_id"] as? String, !agentID.isEmpty { return }
                 if object?["hook_event_name"] as? String == "Notification",
                    let type = object?["notification_type"] as? String,
-                   !["permission_prompt", "elicitation_dialog", "agent_needs_input"].contains(type) { return }
+                   !["permission_prompt", "elicitation_dialog", "agent_needs_input", "ToolPermission"].contains(type) { return }
                 events = [AgentEvent(type: "source-unknown", agent: kind.displayName, sourceEvent: "UnrecognizedHook")]
             }
             HookHealth.record(provider: kind, parsed: mapped != nil, directory: LinglongtaiPaths.applicationSupport)
@@ -307,10 +307,10 @@ struct LinglongtaiCtl {
 
     private static func printUsage() {
         print("灵动岛本地事件总线")
-        print("  start --agent codex|claude|doubao|work-buddy|grok-bot|antigravity --title \"任务\"")
+        print("  start --agent codex|claude|doubao|work-buddy|grok-bot|antigravity|gemini --title \"任务\"")
         print("  update --id <UUID> [--status running|waiting|completed|failed] [--progress 0.6]")
         print("  finish|wait|fail|stop|delete --id <UUID>")
         print("  clear | list | emit '<AgentEvent JSON>'")
-        print("  hook --provider codex|claude|work-buddy < hook-input.json")
+        print("  hook --provider codex|claude|work-buddy|gemini < hook-input.json")
     }
 }

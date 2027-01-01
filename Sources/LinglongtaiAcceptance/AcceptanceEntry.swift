@@ -94,9 +94,10 @@ struct LinglongtaiAcceptance {
         reduced.target = 32
         reduced.advance(by: 1.0 / 120, reduceMotion: true)
         check("reduce motion snaps without rebound", reduced.value == 32 && reduced.velocity == 0)
-        check("product has six user-facing agents", AgentCatalog.supportedKinds == [.codex, .claude, .doubao, .workBuddy, .grokBot, .antigravity])
+        check("product has seven user-facing agents", AgentCatalog.supportedKinds == [.codex, .claude, .doubao, .workBuddy, .grokBot, .antigravity, .gemini])
         check("grok aliases resolve to the desktop bot", AgentKind.resolve("Grok") == .grokBot && AgentKind.resolve("xAI Bot") == .grokBot && AgentKind.resolve("com.anysphere.sand") == .grokBot)
         check("antigravity aliases resolve to Antigravity", AgentKind.resolve("Antigravity") == .antigravity && AgentKind.resolve("agy") == .antigravity && AgentKind.resolve("com.google.antigravity") == .antigravity && AgentKind.resolve("com.google.antigravity-ide") == .antigravity)
+        check("gemini aliases resolve to Gemini", AgentKind.resolve("Gemini") == .gemini && AgentKind.resolve("gemini-cli") == .gemini && AgentKind.resolve("Google Gemini") == .gemini && AgentKind.resolve("com.google.GeminiMacOS") == .gemini)
 
         let metrics = IslandMetrics(notchWidth: 184, notchHeight: 32)
         check("status expands horizontally only", metrics.size(for: .medium).height == 32 && metrics.size(for: .medium).width > 184)
@@ -282,6 +283,7 @@ struct LinglongtaiAcceptance {
         runDoubaoRevisionChecks { name, condition in check(name, condition) }
         runGrokBotRevisionChecks { name, condition in check(name, condition) }
         runAntigravityRevisionChecks { name, condition in check(name, condition) }
+        runGeminiRevisionChecks { name, condition in check(name, condition) }
         runLabelMotionChecks { name, condition in check(name, condition) }
         runJournalRevisionChecks { name, condition in check(name, condition) }
         runWorkBuddyTitleRevisionChecks { name, condition in check(name, condition) }

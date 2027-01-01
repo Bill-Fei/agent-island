@@ -439,10 +439,21 @@ struct IslandTelemetryPane: View {
                     .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
 
-            Text(LF("%@ 暂不提供本地 Token 日志，仅展示真实观察到的轮次与活跃时长。", L(task.agent)))
+            Text(nonTokenFallbackCopy)
                 .font(.system(size: 11))
                 .foregroundStyle(.white.opacity(0.42))
                 .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var nonTokenFallbackCopy: String {
+        switch kind {
+        case .gemini:
+            return L("桌面版暂不提供本地 Token；使用 Gemini CLI 时会在响应结束后自动统计。")
+        case .doubao, .grokBot:
+            return LF("%@ 暂不提供本地 Token 日志，仅展示真实观察到的轮次与活跃时长。", L(task.agent))
+        default:
+            return L("今日暂未产生 Token 记录，先展示已观察到的轮次与活跃时长。")
         }
     }
 

@@ -164,10 +164,50 @@ class Smoke:
         self.check("journal " + cut + " preserves committed event bytes", (directory / "events.jsonl").read_bytes().startswith(prefix + stop_bytes))
         self.events += len(rows)
 
+    def gemini_cli(self, directory):
+        session = "raw-session-gemini-cli"
+        events_seq = [
+            ("SessionStart", {}),
+            ("BeforeAgent", {}),
+            ("BeforeTool", {"tool_name": "run_shell_command", "call_id": "call-gem-1"}),
+            ("AfterTool", {"tool_name": "run_shell_command", "call_id": "call-gem-1"}),
+            ("Notification", {"notification_type": "ToolPermission"}),
+            ("AfterAgent", {}),
+            ("BeforeAgent", {}),
+            ("AfterAgent", {}),
+            ("SessionEnd", {}),
+        ]
+        for name, extra in events_seq:
+            payload = {
+                "hook_event_name": name, "session_id": session,
+                "prompt": PRIVATE, "transcript_path": "/private/" + PRIVATE,
+                "tool_input": {"command": PRIVATE}, "tool_response": PRIVATE,
+                "message": PRIVATE, "environment": {"TOKEN": PRIVATE},
+            }
+            payload.update(extra)
+            with self.lock:
+                self.processes += 1
+            result = subprocess.run(
+                [str(self.ctl), "hook", "--provider", "gemini", "--data-dir", str(directory)],
+                input=json.dumps(payload).encode(), capture_output=True, timeout=15,
+            )
+            self.check("gemini observer process succeeds silently", result.returncode == 0 and not result.stdout and not result.stderr)
+        rows = self.records(directory)
+        self.check("gemini cli emits all 9 lifecycle events", len(rows) == 9 and [r["sourceEvent"] for r in rows] == [e[0] for e in events_seq])
+        self.check("gemini cli agent label and tool label", all(r["agent"] == "Gemini" for r in rows) and rows[2]["toolLabel"] == "执行命令")
+        self.check("gemini cli turns stay distinct and ToolPermission requests waiting",
+                   rows[1]["id"] == rows[2]["id"] == rows[3]["id"] == rows[4]["id"] == rows[5]["id"]
+                   and rows[4]["status"] == "waiting" and rows[4]["requiresApproval"] is True
+                   and rows[5]["status"] == "completed"
+                   and rows[6]["id"] == rows[7]["id"] and rows[6]["id"] != rows[1]["id"]
+                   and rows[8]["type"] == "end-session")
+        self.events += len(rows)
+
     def run(self, root):
         self.serial(root / "serial")
         self.native(root / "native")
         self.concurrent(root / "parallel")
+        self.gemini_cli(root / "gemini-cli")
         for cut in ["none", "partial", "complete"]:
             self.journal_recovery(root / ("journal-" + cut), cut)
 

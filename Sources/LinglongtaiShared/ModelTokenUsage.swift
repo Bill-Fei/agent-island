@@ -90,6 +90,7 @@ public enum TokenTelemetrySource: String, Codable, CaseIterable, Hashable, Senda
     case magpie
     case claudeCode = "claude-code"
     case codex
+    case geminiCLI = "gemini-cli"
     case antigravity
 
     /// Higher priority wins when two sources report the exact same `response_id`.
@@ -99,12 +100,13 @@ public enum TokenTelemetrySource: String, Codable, CaseIterable, Hashable, Senda
         case .magpie: return 40
         case .claudeCode: return 30
         case .codex: return 20
+        case .geminiCLI: return 15
         case .antigravity: return 10
         }
     }
 }
 
-/// Attribution bucket used in the Usage Dashboard. Keeps the top island's 6
+/// Attribution bucket used in the Usage Dashboard. Keeps the top island's 7
 /// first-class agents intact while giving non-agent Magpie-routed calls (e.g.
 /// `node` scripts) a clean, honest bucket.
 public enum UsageAttribution: String, Codable, CaseIterable, Hashable, Sendable {
@@ -114,6 +116,7 @@ public enum UsageAttribution: String, Codable, CaseIterable, Hashable, Sendable 
     case workBuddy = "work-buddy"
     case grokBot = "grok-bot"
     case antigravity
+    case gemini
     case magpieRouter = "magpie-router"
     case custom
 
@@ -125,6 +128,7 @@ public enum UsageAttribution: String, Codable, CaseIterable, Hashable, Sendable 
         case .workBuddy: return AgentKind.workBuddy.displayName
         case .grokBot: return AgentKind.grokBot.displayName
         case .antigravity: return AgentKind.antigravity.displayName
+        case .gemini: return AgentKind.gemini.displayName
         case .magpieRouter: return "路由调用 (Magpie)"
         case .custom: return AgentKind.custom.displayName
         }
@@ -138,6 +142,7 @@ public enum UsageAttribution: String, Codable, CaseIterable, Hashable, Sendable 
         case .workBuddy: return AgentKind.workBuddy.colorHex
         case .grokBot: return AgentKind.grokBot.colorHex
         case .antigravity: return AgentKind.antigravity.colorHex
+        case .gemini: return AgentKind.gemini.colorHex
         case .magpieRouter: return "#E8B080"
         case .custom: return AgentKind.custom.colorHex
         }
@@ -151,6 +156,7 @@ public enum UsageAttribution: String, Codable, CaseIterable, Hashable, Sendable 
         case .workBuddy: return .workBuddy
         case .grokBot: return .grokBot
         case .antigravity: return .antigravity
+        case .gemini: return .gemini
         case .magpieRouter, .custom: return nil
         }
     }
@@ -163,6 +169,7 @@ public enum UsageAttribution: String, Codable, CaseIterable, Hashable, Sendable 
         case .workBuddy: return .workBuddy
         case .grokBot: return .grokBot
         case .antigravity: return .antigravity
+        case .gemini: return .gemini
         case .custom: return .custom
         }
     }
@@ -182,6 +189,9 @@ public enum UsageAttribution: String, Codable, CaseIterable, Hashable, Sendable 
         }
         if normalized.contains("antigravity") || normalized == "agy" {
             return .antigravity
+        }
+        if normalized.contains("gemini") {
+            return .gemini
         }
         if normalized.contains("doubao") || normalized.contains("豆包") {
             return .doubao

@@ -17,12 +17,12 @@ public struct ToolStep: Codable, Equatable, Identifiable, Sendable {
 
     public static func label(for name: String?) -> String {
         switch name {
-        case "Bash", "exec_command", "shell", "shell_command", "run_command", "manage_task": return "执行命令"
-        case "Read", "read_file", "read_resource", "list_resources": return "读取文件"
-        case "Write", "Edit", "apply_patch", "write_file", "edit_file": return "编辑文件"
-        case "Grep", "Glob", "grep_search", "find_by_name": return "检索文件"
-        case "WebSearch", "web_search", "search_web", "search_marketplace": return "搜索资料"
-        case "WebFetch", "read_url_content": return "读取网页"
+        case "Bash", "exec_command", "shell", "shell_command", "run_command", "run_shell_command", "manage_task": return "执行命令"
+        case "Read", "read_file", "read_resource", "list_resources", "list_directory": return "读取文件"
+        case "Write", "Edit", "apply_patch", "write_file", "edit_file", "replace": return "编辑文件"
+        case "Grep", "Glob", "glob", "grep_search", "find_by_name": return "检索文件"
+        case "WebSearch", "web_search", "search_web", "google_web_search", "search_marketplace": return "搜索资料"
+        case "WebFetch", "web_fetch", "read_url_content": return "读取网页"
         default: return "工具调用"
         }
     }
@@ -31,12 +31,12 @@ public struct ToolStep: Codable, Equatable, Identifiable, Sendable {
 extension AgentTask {
     public mutating func recordToolEvent(_ event: AgentEvent) {
         guard let name = event.sourceEvent,
-              ["PreToolUse", "PostToolUse", "PostToolUseFailure"].contains(name),
+              ["PreToolUse", "PostToolUse", "PostToolUseFailure", "BeforeTool", "AfterTool"].contains(name),
               let date = event.createdAt else { return }
         // Never pair anonymous callbacks speculatively. Their labels describe
         // observations, not uniquely identified executions.
         let key = event.toolStepID ?? "observation:\(name):\(date.timeIntervalSince1970)"
-        let state: ToolStep.State = name == "PreToolUse" ? .running : name == "PostToolUseFailure" ? .failed : .returned
+        let state: ToolStep.State = (name == "PreToolUse" || name == "BeforeTool") ? .running : name == "PostToolUseFailure" ? .failed : .returned
         if let index = toolSteps.firstIndex(where: { $0.id == key }) {
             guard date >= toolSteps[index].updatedAt,
                   toolSteps[index].state == .running else { return }

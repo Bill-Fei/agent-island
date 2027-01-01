@@ -33,7 +33,9 @@ public struct AIWorkDuration: Sendable {
 
     public mutating func consume(_ event: AgentEvent) {
         guard let date = event.createdAt, let agent = event.agent,
-              IntegrationConfiguration.providers.contains(AgentKind.resolve(agent)), event.sourceEvent != nil else { return }
+              IntegrationConfiguration.providers.contains(AgentKind.resolve(agent)),
+              let sourceEvent = event.sourceEvent,
+              !sourceEvent.hasPrefix("GeminiDesktop") else { return }
         if event.type == "source-unknown" { discontinuity(at: date); return }
         if event.type == "ambiguous-turn" {
             guard event.sessionID != nil else { unknown.append(date); return }
@@ -60,9 +62,11 @@ public struct AIWorkDuration: Sendable {
         watermarks[id] = date
         if let session = event.sessionID { sessionsByTask[id] = session }
         if let old = event.replacesTaskID, let value = active.removeValue(forKey: old) { active[id] = value }
-        // An interrupted round has no terminal timestamp. A new Claude prompt
+        // An interrupted round has no terminal timestamp. A new Claude/Gemini prompt
         // retires it without counting the unobserved gap.
-        if event.sourceEvent == "UserPromptSubmit" && AgentKind.resolve(agent) == .claude && event.sessionID != nil {
+        let resolvedAgent = AgentKind.resolve(agent)
+        if (sourceEvent == "UserPromptSubmit" || sourceEvent == "BeforeAgent") &&
+            (resolvedAgent == .claude || resolvedAgent == .gemini) && event.sessionID != nil {
             for (old, value) in active where old != id && value.session == event.sessionID {
                 active.removeValue(forKey: old)
                 unknown.append(date)

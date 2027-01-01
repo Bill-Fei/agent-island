@@ -52,7 +52,7 @@ struct AppSettingsView: View {
             )) {
                 SettingLabel(
                     title: "任务变化时自动提示",
-                    detail: "新任务、待确认或结束时展开 10 秒。"
+                    detail: "新任务或结束时轻提示 3 秒，待确认时展开 10 秒。"
                 )
             }
 
@@ -119,7 +119,7 @@ struct AppSettingsView: View {
                     title: "开会与录屏自动静音",
                     detail: store.isMeetingMuted
                         ? "当前检测到麦克风活跃，已自动保持小态静音，悬停仍可随时查看。"
-                        : "检测到麦克风在会议或录屏中使用时，抑制 10 秒中态自动弹出。"
+                        : "检测到麦克风在会议或录屏中使用时，抑制中态自动弹出。"
                 )
             }
         }
@@ -238,6 +238,10 @@ struct AppSettingsView: View {
                             }
                             if kind == .antigravity {
                                 Text("只读本地状态，需在 Antigravity 里处理")
+                                    .font(.system(size: 11)).foregroundStyle(.secondary)
+                            }
+                            if kind == .gemini {
+                                Text("桌面版自动只读状态；CLI 支持 Hook 与 Token")
                                     .font(.system(size: 11)).foregroundStyle(.secondary)
                             }
                         }
